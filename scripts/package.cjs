@@ -1,0 +1,14 @@
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
+const { name, version } = require("../package.json");
+const root = path.resolve(__dirname, "..");
+const directory = path.join(root, "release"); fs.mkdirSync(directory, { recursive: true });
+const output = path.join(directory, name + "-" + version + ".vsix");
+const result = spawnSync(process.execPath, [require.resolve("@vscode/vsce/vsce"), "package", "--no-dependencies", "--allow-missing-repository", "--out", output], { cwd: root, shell: false, windowsHide: true, stdio: "inherit" });
+if (result.error) throw result.error;
+if (result.status !== 0) process.exit(result.status || 1);
+const checksum = createHash("sha256").update(fs.readFileSync(output)).digest("hex");
+fs.writeFileSync(output + ".sha256", checksum + "  " + path.basename(output) + "\n");
+console.log("Ready:", output); console.log("SHA-256:", checksum);
