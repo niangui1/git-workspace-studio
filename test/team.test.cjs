@@ -114,6 +114,9 @@ test("team fetch and Gerrit imports expose colleagues' commits while preserving 
   assert.equal((await repo.snapshot(100, "all", review.ref)).team.comparison.behind, 2);
   assert.deepEqual(await scene(root), before);
   assert.deepEqual(await repo.checkpoints(), []);
+  await assert.rejects(repo.fetchReview("origin", "12345/2", initial), /不一致/);
+  assert.equal((await runGit(root, ["rev-parse", review.ref])).trim(), reviewHash);
+  assert.equal((await runGit(root, ["for-each-ref", "--format=%(refname)", "refs/git-workspace-studio-fetch/"])).trim(), "");
 
   const refsBeforeErrors = await repo.refs();
   await assert.rejects(repo.fetchReview("origin", "12345/3"));

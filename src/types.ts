@@ -32,6 +32,12 @@ export interface Snapshot {
   team: TeamInfo; comparisonRef: string;
 }
 export interface CommitDetail { commit: Commit; body: string; files: CommitFile[]; base: string | null }
-export type DiffScope = "commit" | "staged" | "working";
-export interface DiffRequest { scope: DiffScope; path: string; hash?: string }
+export interface CommitComparison { from: Commit; to: Commit; files: CommitFile[] }
+export interface ReviewPreflight {
+  root: string; branch: string | null; head: string; target: string; targetHash: string;
+  mergeBases: string[]; total: number; behind: number; dirty: number; operation: string | null; limited: boolean;
+  commits: { commit: Commit; changeIds: string[]; issues: string[] }[];
+}
+export type DiffScope = "commit" | "staged" | "working" | "range";
+export interface DiffRequest { scope: DiffScope; path: string; hash?: string; base?: string }
 export interface DiffContent { title: string; patch: string; binary: boolean }

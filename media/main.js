@@ -6,6 +6,9 @@
   let nextRequest = 0, selectionVersion = 0, diffVersion = 0;
   let data = null, view = "history", selectedHash = null, detail = null, diff = null, diffSpec = null;
   let busy = false, busyText = "", error = "", search = "", authorFilter = "", relationFilter = "all", loadingDetail = false;
+  let appliedRevision = 0, comparison = null, anchorHash = null, gerritPage = null, gerritQuery = "status:open", loadedGerritQuery = "";
+  const reviewSelections = new Map();
+  let preflight = null, preflightTarget = "";
   const savedDrafts = (vscode.getState() || {}).drafts || {};
   let draft = "", draftKey = "";
   function persistDraft() { if (draftKey) savedDrafts[draftKey] = draft; vscode.setState({ drafts: savedDrafts }); }
@@ -53,7 +56,7 @@
   function empty(title, subtitle, name, compact) { const box = el("div", "empty" + (compact ? " compact" : "")); box.append(icon(name || "graph", compact ? 23 : 32)); if (title) box.append(el("strong", "", title)); box.append(el("div", "", subtitle)); return box; }
   function request(command, args) {
     const requestId = ++nextRequest;
-    return new Promise(function (resolve, reject) { pending.set(requestId, { resolve: resolve, reject: reject }); vscode.postMessage(Object.assign({ requestId: requestId, command: command }, args || {})); });
+    return new Promise(function (resolve, reject) { pending.set(requestId, { resolve: resolve, reject: reject }); vscode.postMessage(Object.assign({ requestId: requestId, command: command, repository: snapshot() ? snapshot().root : undefined }, args || {})); });
   }
   function toast(message) {
     if (!message) return;
@@ -62,23 +65,36 @@
   }
   async function action(command, args, label) {
     if (busy) return;
+    const sourceRoot = snapshot() && snapshot().root;
     busy = true; busyText = label || "正在操作"; error = ""; render();
     try {
       const value = await request(command, args);
+      if (!["selectRepository", "addRepository"].includes(command) && sourceRoot !== (snapshot() && snapshot().root)) return;
+      if (value && value.gerritRoot && (!snapshot() || value.gerritRoot !== snapshot().root)) return;
       if (value && value.selectedHash) { search = ""; authorFilter = ""; relationFilter = "all"; selectedHash = value.selectedHash; detail = null; }
       if (value && value.state) applyState(value.state);
       if (value && Object.prototype.hasOwnProperty.call(value, "snapshot")) applyState(value);
+      if (value && value.comparison) comparison = value.comparison;
+      if (value && value.preflight) preflight = value.preflight;
+      if (value && value.gerritPage) {
+        const query = args && args.query ? args.query : "status:open";
+        gerritPage = args && args.offset && gerritPage && query === loadedGerritQuery ? { changes: gerritPage.changes.concat(value.gerritPage.changes.filter(function (item) { return !gerritPage.changes.some(function (existing) { return existing.number === item.number; }); })), more: value.gerritPage.more, next: value.gerritPage.next } : value.gerritPage;
+        loadedGerritQuery = query;
+      }
       if (value && value.message) toast(value.message);
-      if (value && value.warning) error = value.warning;
       if (command === "commit" && value && value.hash) { draft = ""; persistDraft(); }
       if (value && value.nextView) navigate(value.nextView);
+      if (value && value.warning) error = value.warning;
       return value;
     } catch (failure) { error = failure.message; }
     finally { busy = false; render(); }
   }
   function snapshot() { return data && data.snapshot; }
   function applyState(value) {
+    if (!value || (value.revision && value.revision < appliedRevision)) return;
+    if (value.revision) appliedRevision = value.revision;
     const previous = snapshot(); const oldRoot = previous && previous.root;
+    const previousConnection = data && data.gerrit;
     data = value;
     const current = snapshot();
     const nextDraftKey = current ? current.root + "\0" + (current.status.branch || current.status.head || "unborn") + "\0" + (current.activeRework ? current.activeRework.id : "") : "";
@@ -87,14 +103,18 @@
       draft = Object.prototype.hasOwnProperty.call(savedDrafts, draftKey) ? savedDrafts[draftKey] : current && current.activeRework ? current.activeRework.message : "";
     }
     if (!current || current.root !== oldRoot) {
-      selectionVersion++; diffVersion++; selectedHash = null; detail = null; diff = null; diffSpec = null; search = ""; authorFilter = ""; relationFilter = "all"; scroll = 0;
+      selectionVersion++; diffVersion++; selectedHash = null; detail = null; diff = null; diffSpec = null; search = ""; authorFilter = ""; relationFilter = "all"; scroll = 0; loadingDetail = false; comparison = null; anchorHash = null; gerritPage = null; gerritQuery = "status:open"; loadedGerritQuery = ""; reviewSelections.clear();
+      if (view === "comparison") view = "history";
+      preflight = null; preflightTarget = "";
     }
+    if (preflight && current && (preflight.head !== current.status.head || preflight.branch !== current.status.branch || preflight.dirty !== current.status.files.length || preflight.operation !== current.status.operation || !current.refs.some(function (ref) { return ref.fullName === preflight.target && ref.hash === preflight.targetHash; }))) preflight = null;
+    if (!value.gerrit || JSON.stringify(previousConnection) !== JSON.stringify(value.gerrit)) { gerritPage = null; loadedGerritQuery = ""; reviewSelections.clear(); }
     if (current && authorFilter && !current.commits.some(function (commit) { return commit.author === authorFilter; })) authorFilter = "";
     if (current && current.team.comparison.ahead === null) relationFilter = "all";
     render();
-    if (current && view === "history" && (!detail || !current.commits.some(function (commit) { return commit.hash === selectedHash; }))) {
-      const first = current.commits.find(function (commit) { return commit.hash === selectedHash; }) || current.commits[0]; if (first) void selectCommit(first.hash); else { detail = null; selectedHash = null; diff = null; render(); }
-    } else if (current && view === "workspace" && diffSpec && diffSpec.scope !== "commit") {
+    if (current && view === "history" && (!detail || (previous && previous.historyRef !== current.historyRef))) {
+      const first = current.commits.find(function (commit) { return commit.hash === selectedHash; }) || current.commits[0]; if (first) { if (!loadingDetail || first.hash !== selectedHash) void selectCommit(first.hash); } else { selectionVersion++; diffVersion++; loadingDetail = false; detail = null; selectedHash = null; diff = null; diffSpec = null; render(); }
+    } else if (current && view === "workspace" && diffSpec && ["staged", "working"].includes(diffSpec.scope)) {
       const file = current.status.files.find(function (file) { return file.path === diffSpec.path && (diffSpec.scope === "staged" ? file.staged : file.unstaged); });
       if (file) void selectDiff(diffSpec); else { diff = null; diffSpec = null; render(); }
     }
@@ -119,7 +139,8 @@
   function navigate(next) {
     view = next; diff = null; diffSpec = null; error = ""; diffVersion++; selectionVersion++; loadingDetail = false;
     render();
-    if (next === "history") { if (detail && detail.files[0]) void selectDiff({ scope: "commit", hash: detail.commit.hash, path: detail.files[0].path }); else if (snapshot() && snapshot().commits[0]) void selectCommit(snapshot().commits[0].hash); }
+    if (next === "history") { if (detail && detail.commit.hash === selectedHash && detail.files[0]) void selectDiff({ scope: "commit", hash: detail.commit.hash, path: detail.files[0].path }); else if (snapshot() && snapshot().commits[0]) void selectCommit(selectedHash || snapshot().commits[0].hash); }
+    if (next === "comparison" && comparison && comparison.files[0]) void selectDiff({ scope: "range", base: comparison.from.hash, hash: comparison.to.hash, path: comparison.files[0].path });
   }
   function date(value, full) { const d = new Date(value); return Number.isNaN(d.getTime()) ? value : d.toLocaleString("zh-CN", full ? { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" } : { month: "2-digit", day: "2-digit" }); }
 
@@ -129,7 +150,7 @@
     const name = el("div", "brand-name", "Git Workspace"); name.append(el("small", "", "Studio")); brand.append(name); side.append(brand);
     const group = el("div"); group.append(el("div", "nav-label", "工作空间"));
     const nav = el("nav", "nav"); nav.setAttribute("aria-label", "功能导航");
-    [["history", "提交历史", "graph", s ? s.commits.length : 0], ["workspace", "工作区更改", "changes", s ? s.status.files.length : 0], ["recovery", "恢复记录", "history", s ? s.checkpoints.length : 0]].forEach(function (item) {
+    [["history", "提交历史", "graph", s ? s.commits.length : 0], ["workspace", "工作区更改", "changes", s ? s.status.files.length : 0], ["gerrit", "Gerrit 审核", "team", gerritPage ? gerritPage.changes.length : ""], ["preflight", "提交前检查", "shield", preflight ? preflight.total : ""], ["comparison", "节点对比", "changes", comparison ? comparison.files.length : ""], ["recovery", "恢复记录", "history", s ? s.checkpoints.length : 0]].forEach(function (item) {
       const b = el("button", "nav-item" + (view === item[0] ? " active" : "")); b.title = item[1]; b.setAttribute("aria-label", item[1]); if (view === item[0]) b.setAttribute("aria-current", "page");
       b.append(icon(item[2], 17), el("span", "nav-text", item[1]), el("span", "count", item[3])); b.onclick = function () { navigate(item[0]); }; nav.append(b);
     });
@@ -158,6 +179,9 @@
     const wrapper = el("div", "workspace-title"); const content = el("div"); content.append(el("div", "eyebrow", view === "history" ? "Commit explorer" : view === "workspace" ? "Working directory" : "Workspace checkpoints"));
     content.append(el("h1", "", view === "history" ? "每一次提交，都有迹可循。" : view === "workspace" ? "把这一次修改，变成下一次提交。" : "随时回到熟悉的工作现场。"));
     content.append(el("p", "subtitle", view === "history" ? "浏览分支脉络与代码差异，选择一个起点，继续你的开发。" : view === "workspace" ? "查看修改、选择暂存文件，再提交到当前分支。" : "切换历史版本前留下记录，返回时找回原分支和未完成的修改。")); wrapper.append(content);
+    if (view === "gerrit") { content.querySelector(".eyebrow").textContent = "Team reviews"; content.querySelector("h1").textContent = "和团队一起，把改动审清楚。"; content.querySelector("p").textContent = "查询 Gerrit 审核、选择 patch set，查看版本之间的具体变化。"; }
+    if (view === "comparison") { content.querySelector(".eyebrow").textContent = "Compare revisions"; content.querySelector("h1").textContent = "把两个版本，放在一起看。"; content.querySelector("p").textContent = "比较任意两个提交的最终文件变化，或检查 Gerrit patch set 之间的改动。"; }
+    if (view === "preflight") { content.querySelector(".eyebrow").textContent = "Review preflight"; content.querySelector("h1").textContent = "提交审核前，先核对依赖。"; content.querySelector("p").textContent = "检查当前分支相对目标的提交链、审核标识和基线状态。"; }
     if (s) { const good = !s.status.files.length && !s.status.operation; const pill = el("div", "status-pill" + (good ? " good" : "")); pill.append(el("i", "dot"), document.createTextNode(s.status.operation ? "正在 " + s.status.operation : good ? "工作区干净" : s.status.files.length + " 个文件有修改")); wrapper.append(pill); }
     return wrapper;
   }
@@ -182,11 +206,15 @@
     const commits = s.commits.filter(function (commit) {
       return (!authorFilter || commit.author === authorFilter) && (relationFilter === "all" || (relationFilter === "local" ? local : other).has(commit.hash)) && (!query || (commit.subject + " " + commit.author + " " + commit.hash + " " + commit.refs.join(" ")).toLocaleLowerCase().includes(query));
     });
-    const graph = GwsGraph.buildGraph(commits); const width = graph.width;
+    const visible = new Set(commits.map(function (commit) { return commit.hash; }));
+    const filtered = Boolean(query || authorFilter || relationFilter !== "all");
+    const graph = GwsGraph.buildGraph(filtered ? commits.map(function (commit) { return Object.assign({}, commit, { parents: commit.parents.filter(function (hash) { return visible.has(hash); }) }); }) : commits); const width = graph.width;
     if (!commits.length) { container.append(empty(s.commits.length ? "没有匹配的提交" : "从第一次提交开始", s.commits.length ? "调整作者、分支差异或搜索条件；可加载更多历史或扩大分支范围。" : "前往工作区，暂存文件并填写说明，即可创建首次提交。", "commit")); return; }
     commits.forEach(function (commit, index) {
       const row = el("button", "commit-row" + (commit.hash === selectedHash ? " selected" : "")); row.title = commit.subject + "\n" + commit.hash; row.setAttribute("aria-label", commit.subject + " " + commit.hash.slice(0, 8));
-      row.append(commitSvg(graph.rows[index], width)); row.setAttribute("aria-pressed", String(commit.hash === selectedHash));
+      row.id = "commit-" + commit.hash;
+      row.onkeydown = function (event) { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); const next = commits[index + (event.key === "ArrowDown" ? 1 : -1)]; if (next) { void selectCommit(next.hash); const target = document.getElementById("commit-" + next.hash); if (target) { target.focus(); target.scrollIntoView({ block: "nearest" }); } } } };
+      row.append(commitSvg(Object.assign({}, graph.rows[index], { merge: commit.parents.length > 1 }), width)); row.setAttribute("aria-pressed", String(commit.hash === selectedHash));
       const content = el("div", "commit-info"); content.append(el("div", "commit-subject", commit.subject || "（无提交说明）"));
       const meta = el("div", "commit-meta"); meta.append(el("code", "", commit.hash.slice(0, 7)), el("span", "commit-author", commit.author));
       if (commit.hash === s.status.head) meta.append(el("span", "ref-chip head", "当前工作区"));
@@ -223,7 +251,7 @@
     renderTeam(main, s);
     const toolbar = el("div", "toolbar"); const searchBox = el("label", "search"); searchBox.append(icon("search", 14));
     const input = el("input"); input.id = "history-search"; input.type = "search"; input.placeholder = "搜索提交、作者或编号…"; input.value = search; input.setAttribute("aria-label", "搜索已加载的提交");
-    input.oninput = function () { search = input.value; const list = document.getElementById("commit-list"); if (list) historyRows(list, s); };
+    input.oninput = function () { search = input.value; render(); };
     searchBox.append(input); toolbar.append(searchBox);
     const select = el("select", "ref-select"); select.setAttribute("aria-label", "历史分支范围"); select.disabled = busy;
     [["all", "所有分支、标签与审核"], ["HEAD", "当前分支 / HEAD"]].concat(s.refs.map(function (ref) { return [ref.fullName, refLabel(ref)]; })).forEach(function (pair) { const option = el("option", "", pair[1]); option.value = pair[0]; option.selected = s.historyRef === pair[0]; select.append(option); });
@@ -232,7 +260,8 @@
     const everyone = el("option", "", "全部作者（已加载）"); everyone.value = ""; author.append(everyone);
     Array.from(new Set(s.commits.map(function (commit) { return commit.author; }))).sort(function (a, b) { return a.localeCompare(b); }).forEach(function (name) { const option = el("option", "", name); option.value = name; author.append(option); });
     author.value = authorFilter; author.onchange = function () { authorFilter = author.value; scroll = 0; render(); }; toolbar.append(author, el("span", "toolbar-hint", s.commits.length + " 条已加载 · 搜索和筛选限已加载历史")); main.append(toolbar);
-    const split = el("div", "split"); const history = el("section", "history-pane"); const heading = el("div", "section-heading"); heading.append(el("span", "", "提交关系图 · 点选节点查看变更"), el("span", "", "提交 / 作者 / 日期")); history.append(heading);
+    const split = el("div", "split"); const history = el("section", "history-pane"); const heading = el("div", "section-heading"); heading.append(el("span", "", "提交关系图 · 点选节点查看变更"), el("span", "", "↑ ↓ 切换提交")); history.append(heading);
+    if (search || authorFilter || relationFilter !== "all") history.append(el("div", "comparison-note", "筛选视图只连接直接可见的父子节点；清除筛选可查看完整脉络。"));
     const list = el("div", "commit-list"); list.id = "commit-list"; historyRows(list, s); list.addEventListener("scroll", function () { scroll = list.scrollTop; }); history.append(list);
     if (s.hasMore && s.limit < data.maxLimit) history.append(button("加载更多历史提交", null, function () { void action("loadMore", {}, "加载更多历史"); }, "load-more", busy));
     else history.append(el("div", "section-heading", s.hasMore ? "已达 3000 条，请用分支筛选缩小范围" : "已加载此范围内的全部提交"));
@@ -254,6 +283,11 @@
     summary.append(transition);
     actions.append(button("重新编辑此提交", "changes", function () { void action("rework", { hash: detail.commit.hash }, "将提交放回暂存区"); }, "button primary", busy || detail.commit.parents.length !== 1 || !detail.files.length), button("回到此节点并修改", "history", function () { void action("continue", { hash: detail.commit.hash }, "回到所选节点"); }, "button", busy), button("独立工作树", "worktree", function () { void action("worktree", { hash: detail.commit.hash }, "创建独立工作树"); }, "button", busy));
     summary.append(actions, el("div", "helper", "重新编辑：将本次提交变更放回暂存区，适合 Gerrit 修改重提。回到节点：打开该版本后继续新增提交。")); pane.append(summary);
+    const compareActions = el("div", "node-compare-actions");
+    compareActions.append(button(anchorHash === detail.commit.hash ? "已设为对比起点" : "设为对比起点", "commit", function () { anchorHash = detail.commit.hash; render(); toast("已选择起点，再选另一个提交进行比较"); }, "button small", busy));
+    if (anchorHash) { compareActions.append(el("code", "", anchorHash.slice(0, 8)), button("比较这两个节点", "changes", function () { void action("compare", { from: anchorHash, to: detail.commit.hash }, "比较节点"); }, "button small", busy || anchorHash === detail.commit.hash)); }
+    detail.commit.parents.forEach(function (hash) { compareActions.append(button("父提交 " + hash.slice(0, 8), "commit", function () { void selectCommit(hash); }, "button small", busy)); });
+    summary.append(compareActions);
     const heading = el("div", "section-heading"); const totals = el("span", "change-stats");
     totals.append(el("span", "additions", "+" + detail.files.reduce(function (sum, file) { return sum + (file.additions || 0); }, 0)), el("span", "deletions", "−" + detail.files.reduce(function (sum, file) { return sum + (file.deletions || 0); }, 0)));
     heading.append(el("span", "", "本次提交变更 · " + detail.files.length + " 个文件"), totals); pane.append(heading);
@@ -321,6 +355,85 @@
     const preview = el("section", "detail-pane"); const heading = el("div", "section-heading"); heading.append(el("span", "", "更改预览"), el("span", "", diffSpec && diffSpec.scope === "staged" ? "HEAD → 暂存区" : "暂存区 → 工作区")); preview.append(heading); appendDiff(preview); split.append(changes, preview); main.append(split);
   }
 
+  function renderComparison(main) {
+    if (!comparison) { main.append(empty("选择两个提交进行比较", "在提交详情中先设置起点，再选择另一个节点并点击“比较这两个节点”。Gerrit 审核中也可直接比较两个 patch set。", "changes")); return; }
+    const card = el("div", "team-card"); const route = el("div", "comparison-route");
+    route.append(el("code", "", comparison.from.hash.slice(0, 12)), el("span", "", comparison.from.subject), icon("arrow", 16), el("code", "", comparison.to.hash.slice(0, 12)), el("span", "", comparison.to.subject));
+    card.append(route, el("div", "helper", "方向：起点 → 目标。显示最终文件内容的差异，包含两个节点之间的基线变化。"), button("交换对比方向", "refresh", function () { void action("compare", { from: comparison.to.hash, to: comparison.from.hash }, "交换比较方向"); }, "button small", busy)); main.append(card);
+    const split = el("div", "split"); const left = el("section", "changes-pane"); left.append(el("div", "section-heading", "节点间变更 · " + comparison.files.length + " 个文件"));
+    if (!comparison.files.length) left.append(empty("文件内容一致", "这两个节点之间没有文件差异。提交说明和作者仍可能不同。", "check"));
+    comparison.files.forEach(function (file) {
+      const row = el("button", "file-row" + (diffSpec && diffSpec.scope === "range" && diffSpec.base === comparison.from.hash && diffSpec.hash === comparison.to.hash && diffSpec.path === file.path ? " selected" : "")); row.title = file.originalPath ? file.originalPath + " → " + file.path : file.path;
+      row.append(el("span", "file-status " + file.status, file.status), el("span", "file-name mono", file.path));
+      if (file.additions === null) row.append(el("span", "tag", "二进制"));
+      else { const counts = el("span", "change-stats"); counts.append(el("span", "additions", "+" + (file.additions || 0)), el("span", "deletions", "−" + (file.deletions || 0))); row.append(counts); }
+      row.onclick = function () { void selectDiff({ scope: "range", base: comparison.from.hash, hash: comparison.to.hash, path: file.path }); }; left.append(row);
+    });
+    const right = el("section", "detail-pane"); appendDiff(right); split.append(left, right); main.append(split);
+  }
+
+  function renderGerrit(main) {
+    const connection = data.gerrit; const controls = el("section", "team-card");
+    const heading = el("div", "team-heading"); heading.append(el("strong", "", connection ? connection.project : "连接团队 Gerrit"), button(connection ? "修改 Gerrit 连接" : "配置 Gerrit 连接", "team", function () { void action("gerritConfigure", {}, "配置 Gerrit 连接"); }, "button", busy)); controls.append(heading);
+    if (!connection) { controls.append(el("div", "helper", "填写服务器 HTTPS 地址与项目名即可读取公开审核。私有项目可使用 HTTP 用户名和密码，密码保存在编辑器 SecretStorage 中。连接按本地仓库分别保存。")); main.append(controls); return; }
+    controls.append(el("div", "connection-line", connection.url + " · " + (connection.username ? connection.username : "匿名读取")));
+    const form = el("form", "gerrit-query"); const input = el("input"); input.id = "gerrit-query"; input.type = "search"; input.maxLength = 1000; input.value = gerritQuery; input.placeholder = "status:open owner:self"; input.setAttribute("aria-label", "Gerrit 审核查询"); input.disabled = busy; input.oninput = function () { gerritQuery = input.value; };
+    function query() { void action("gerritList", { query: gerritQuery, offset: 0 }, "查询 Gerrit 审核"); }
+    form.onsubmit = function (event) { event.preventDefault(); if (!busy) query(); }; form.append(input, button("查询审核", "search", query, "button primary", busy)); controls.append(form);
+    const presets = el("div", "actions");
+    [["团队待审", "status:open"], ["我的提交", "status:open owner:self"], ["待我审核", "status:open reviewer:self -owner:self"], ["已 Abandon", "status:abandoned"], ["已合入", "status:merged"]].forEach(function (item) { presets.append(button(item[0], null, function () { gerritQuery = item[1]; query(); }, "button small", busy || (!connection.username && item[1].includes("self")))); });
+    presets.append(button("断开此连接", null, function () { gerritPage = null; void action("gerritDisconnect", {}, "断开连接"); }, "button small", busy)); controls.append(presets, el("div", "helper", "查询只读取所配置项目；点击查询时获取服务器当前状态。导入使用仓库已有 remote 和 Git 认证。")); main.append(controls);
+    if (!gerritPage) { main.append(empty("查询团队审核", "可使用上方快捷筛选，或填写 Gerrit 查询条件。", "team")); return; }
+    if (!gerritPage.changes.length) { main.append(empty("没有匹配的审核", "调整查询条件，或确认当前账号具有项目读取权限。", "search")); return; }
+    const list = el("div", "review-list"); const statuses = { NEW: "审核中", MERGED: "已合入", ABANDONED: "已 Abandon" };
+    gerritPage.changes.forEach(function (change) {
+      const chosen = reviewSelections.get(change.number) || { patchSet: (change.revisions.find(function (revision) { return revision.hash === change.currentRevision; }) || change.revisions[0] || {}).number, base: (change.revisions[1] || change.revisions[0] || {}).number };
+      reviewSelections.set(change.number, chosen);
+      const card = el("article", "review-card"); const top = el("div", "team-heading");
+      const subject = el("strong", "review-subject", "#" + change.number + " · " + change.subject); top.append(subject, el("span", "tag " + (change.status === "MERGED" ? "success" : ""), statuses[change.status] || change.status)); card.append(top);
+      card.append(el("div", "review-meta", change.owner + " · " + change.branch + " · " + change.updated));
+      const labels = el("div", "actions review-labels"); change.labels.forEach(function (label) { labels.append(el("span", "tag", label.name + " " + label.value)); }); card.append(labels);
+      const actions = el("div", "actions"); const select = el("select", "ref-select"); select.setAttribute("aria-label", "审核 " + change.number + " 的 patch set"); select.disabled = busy;
+      change.revisions.forEach(function (revision) { const option = el("option", "", "Patch set " + revision.number + " · " + revision.hash.slice(0, 8)); option.value = revision.number; option.selected = revision.number === chosen.patchSet; select.append(option); });
+      const base = el("select", "ref-select"); base.setAttribute("aria-label", "审核 " + change.number + " 的对比起点"); base.disabled = busy;
+      change.revisions.forEach(function (revision) { const option = el("option", "", "起点 · Patch set " + revision.number); option.value = revision.number; option.selected = revision.number === chosen.base; base.append(option); });
+      function remember() { chosen.patchSet = Number(select.value); chosen.base = Number(base.value); }
+      select.onchange = base.onchange = remember;
+      actions.append(select, button("导入此版本", "download", function () { void action("gerritImport", { number: change.number, patchSet: Number(select.value) }, "导入审核版本"); }, "button", busy || !change.revisions.length));
+      if (change.revisions.length > 1) { const compare = button("比较 Patch sets", "changes", function () { void action("gerritCompare", { number: change.number, fromPatchSet: Number(base.value), patchSet: Number(select.value) }, "导入并比较审核版本"); }, "button", busy || select.value === base.value); select.onchange = base.onchange = function () { remember(); compare.disabled = busy || select.value === base.value; }; actions.append(base, compare); }
+      actions.append(button("在 Gerrit 打开", "external", function () { void action("gerritOpen", { number: change.number }, "打开审核"); }, "button subtle", busy)); card.append(actions); list.append(card);
+    }); main.append(list);
+    if (gerritPage.more) main.append(button("加载更多审核", null, function () { void action("gerritList", { query: loadedGerritQuery, offset: gerritPage.next }, "加载更多审核"); }, "button review-more", busy));
+  }
+
+  function renderPreflight(main, s) {
+    const refs = s.refs.filter(function (ref) { return ref.kind === "branch" || ref.kind === "remote"; });
+    if (!refs.some(function (ref) { return ref.fullName === preflightTarget; })) { const candidate = s.comparisonRef || s.team.upstream || ""; preflightTarget = refs.some(function (ref) { return ref.fullName === candidate; }) ? candidate : ""; }
+    const card = el("section", "team-card"); const controls = el("div", "actions");
+    const select = el("select", "ref-select"); select.setAttribute("aria-label", "提交检查的目标分支"); select.disabled = busy;
+    const prompt = el("option", "", "选择 Gerrit 目标分支"); prompt.value = ""; select.append(prompt);
+    refs.forEach(function (ref) { const option = el("option", "", refLabel(ref)); option.value = ref.fullName; select.append(option); }); select.value = preflightTarget;
+    select.onchange = function () { preflightTarget = select.value; preflight = null; render(); };
+    controls.append(select, button("检查当前提交链", "shield", function () { void action("preflight", { target: preflightTarget }, "检查提交链与审核标识"); }, "button primary", busy || !preflightTarget || !s.status.head));
+    card.append(controls, el("div", "helper", "使用本地已有目标引用；需要最新基线时先获取团队更新。结果只用于核对，不会推送或修改 Gerrit。分支独有提交也可能已上传待审。")); main.append(card);
+    if (!preflight) { main.append(empty("先选目标，再检查提交链", "检查覆盖目标分支中不存在、但当前 HEAD 可达的提交。", "shield")); return; }
+    const report = el("section", "team-card");
+    report.append(el("strong", "", (preflight.branch || "detached HEAD") + " → " + preflight.target.replace(/^refs\/(heads|remotes)\//, "")), el("p", "helper", "当前独有 " + preflight.total + " 个提交 · 目标独有 " + preflight.behind + " 个提交 · " + preflight.dirty + " 个文件未提交"));
+    if (!preflight.mergeBases.length) report.append(el("p", "preflight-warning", "两端没有可见的共同祖先。请核对仓库、目标分支及浅克隆历史。"));
+    else if (preflight.mergeBases.length > 1) report.append(el("p", "preflight-warning", "存在多个共同基线，请检查交叉合并和依赖关系。"));
+    if (preflight.behind) report.append(el("p", "preflight-warning", "目标分支有当前分支未包含的提交，请核对基线是否符合团队要求。"));
+    if (preflight.operation || !preflight.branch) report.append(el("p", "preflight-warning", preflight.operation ? "先完成进行中的 " + preflight.operation + " 操作。" : "当前处于 detached HEAD，请先创建分支。"));
+    if (preflight.dirty) report.append(el("p", "helper", "未提交内容不在本次提交链检查中。完成修改和本地提交后，请重新检查。"));
+    if (preflight.limited) report.append(el("p", "preflight-warning", "仅检查最近 200 个独有提交，以下不代表完整依赖链；重复审核标识只在该范围内检查。"));
+    if (!preflight.total) report.append(el("p", "helper", "当前分支没有目标分支以外的提交。"));
+    else if (!preflight.limited && !preflight.commits.some(function (item) { return item.issues.length; })) report.append(el("p", "helper", "已检查的提交均有唯一审核标识。服务端权限、审核状态和项目提交策略仍以 Gerrit 为准。"));
+    main.append(report);
+    const list = el("div", "review-list"); preflight.commits.forEach(function (item, index) {
+      const row = el("article", "review-card"); row.append(button((index + 1) + " · " + item.commit.subject, "commit", function () { selectedHash = item.commit.hash; detail = null; navigate("history"); }, "button preflight-commit", busy), el("code", "review-meta", item.commit.hash.slice(0, 12)), el("div", "helper", item.changeIds.join(" · ") || "没有审核标识"));
+      item.issues.forEach(function (issue) { row.append(el("p", "preflight-warning", issue)); }); list.append(row);
+    }); main.append(list);
+  }
+
   function renderRecovery(main, s) {
     const intro = el("div", "recovery-intro"); intro.append(icon("shield", 20), el("div", "", "每次在当前目录切换历史版本，都会记录原提交和分支。有修改时，会连同未跟踪文件保存到 Git stash。返回后仍保留备份；当前分支上的新提交也会保留。被 Git 忽略的文件不进入现场备份。")); main.append(intro);
     const list = el("div", "recovery-list");
@@ -354,9 +467,12 @@
     else if (!s) { const box = empty("打开你的第一个 Git 仓库", "在编辑器打开仓库文件夹，或选择本地目录。", "folder"); box.append(button("选择仓库目录", "plus", function () { void action("addRepository", {}, "打开仓库"); }, "button primary", busy)); main.append(box); }
     else if (view === "history") renderHistory(main, s);
     else if (view === "workspace") renderWorkspace(main, s);
+    else if (view === "comparison") renderComparison(main);
+    else if (view === "gerrit") renderGerrit(main);
+    else if (view === "preflight") renderPreflight(main, s);
     else renderRecovery(main, s);
     const footer = el("footer", "footer"); const left = el("span"); left.append(icon("shield", 12), document.createTextNode("历史开发使用新分支 · 工作现场保留可恢复备份"));
-    footer.append(left, el("span", "", "Git Workspace Studio  /  0.3.0")); main.append(footer); shell.append(main); app.replaceChildren(shell);
+    footer.append(left, el("span", "", "Git Workspace Studio  /  " + (data && data.version ? data.version : "0.4.0"))); main.append(footer); shell.append(main); app.replaceChildren(shell);
     const currentList = document.getElementById("commit-list"); if (currentList) currentList.scrollTop = scroll;
     if (focusedId) { const replacement = document.getElementById(focusedId); if (replacement) { replacement.focus({ preventScroll: true }); if (selection && selection[0] !== null) replacement.setSelectionRange(selection[0], selection[1]); } }
   }

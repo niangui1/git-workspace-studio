@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { ChangedFile, Checkpoint, Commit, CommitDetail, CommitFile, DiffContent, DiffRequest, FetchRecord, GitRef, RepositoryStatus, ReviewMode, Snapshot, TeamInfo } from "./types";
+import type { ChangedFile, Checkpoint, Commit, CommitComparison, CommitDetail, CommitFile, DiffContent, DiffRequest, FetchRecord, GitRef, RepositoryStatus, ReviewMode, ReviewPreflight, Snapshot, TeamInfo } from "./types";
 import { prepareReviewMessage, reviewIds } from "./gerrit";
 import { parseReviewRef } from "./team";
 
@@ -111,6 +111,9 @@ function parseNumstat(raw: string): Map<string, { additions: number | null; dele
 }
 
 export class GitRepository {
+  private readonly details = new Map<string, Promise<CommitDetail>>();
+  private readonly comparisons = new Map<string, Promise<CommitComparison>>();
+  private readonly commitWarnings = new Map<string, string>();
   private constructor(public readonly root: string, public readonly commonDir: string, private readonly gitDir: string) {}
 
   static async open(directory: string): Promise<GitRepository> {
@@ -170,20 +173,22 @@ export class GitRepository {
     return (await runGit(this.root, ["rev-parse", "--verify", fullName + "^{commit}"])).trim();
   }
 
-  async history(limit = 150, historyRef = "all"): Promise<Commit[]> {
+  async history(limit = 150, historyRef = "all", knownRefs?: GitRef[], knownHead?: string | null): Promise<Commit[]> {
     limit = Math.max(1, Math.min(3001, Math.floor(limit)));
-    const refs = await this.refs();
+    const refs = knownRefs ?? await this.refs(); const head = knownHead === undefined ? await this.optionalRef("HEAD") : knownHead;
     if (historyRef !== "all" && historyRef !== "HEAD" && !refs.some(ref => ref.fullName === historyRef)) throw new GitError("分支或标签已不存在，请刷新后重选。");
-    if (!await this.optionalRef("HEAD") && refs.length === 0) return [];
-    const revision = historyRef === "all" ? ["--exclude=refs/stash", "--exclude=refs/git-workspace-studio/*", "--all", "HEAD"] : [historyRef];
+    if (!head && refs.length === 0) return [];
+    // Use revision selectors instead of expanding thousands of refs into a
+    // Windows command line. Notes, recovery and transient refs are not history.
+    const revision = historyRef === "all" ? ["--branches", "--remotes", "--tags", "--glob=refs/git-workspace-reviews/*", ...(head ? [head] : [])] : [historyRef === "HEAD" && head ? head : historyRef];
     // An unborn branch can coexist with other branches; do not pass an invalid HEAD.
-    if (!await this.optionalRef("HEAD") && historyRef === "all") revision.pop();
-    if (!await this.optionalRef("HEAD") && historyRef === "HEAD") return [];
+    if (!head && historyRef === "HEAD") return [];
     return parseLog(await runGit(this.root, ["log", "--topo-order", "--date=iso-strict", "--decorate-refs-exclude=refs/git-workspace-studio/*", "--decorate-refs-exclude=refs/stash", "-z", "--format=%H%x00%P%x00%an%x00%aI%x00%s%x00%D", "--max-count=" + limit, ...revision, "--"]));
   }
 
   async snapshot(limit: number, historyRef: string, comparisonRef = ""): Promise<Snapshot> {
-    const [status, commits, refs, checkpoints] = await Promise.all([this.status(), this.history(limit + 1, historyRef), this.refs(), this.checkpoints()]);
+    const [status, refs, checkpoints] = await Promise.all([this.status(), this.refs(), this.checkpoints()]);
+    const commits = await this.history(limit + 1, historyRef, refs, status.head);
     const current = checkpoints.find(item => item.kind === "rework" && item.rework && !item.completedHash && item.newBranch === status.branch && item.rework.baseHash === status.head && !["restored", "preparing", "ready"].includes(item.state));
     const team = await this.teamInfo(status, refs, comparisonRef);
     return { root: this.root, name: path.basename(this.root), status, commits: commits.slice(0, limit), refs, checkpoints, historyRef, limit, hasMore: commits.length > limit, activeRework: current?.rework ? { id: current.id, ...current.rework } : null, team, comparisonRef };
@@ -212,14 +217,22 @@ export class GitRepository {
     });
   }
 
-  async fetchReview(remote: string, input: string): Promise<{ hash: string; ref: string; change: string; patchSet: string }> {
+  async fetchReview(remote: string, input: string, expectedHash?: string): Promise<{ hash: string; ref: string; change: string; patchSet: string }> {
     return this.withMutation(async () => {
       await this.requireRemote(remote); const review = parseReviewRef(input);
       const ref = "refs/git-workspace-reviews/" + remote + "/" + review.change + "/" + review.patchSet;
       await runGit(this.root, ["check-ref-format", ref]);
-      await runGit(this.root, ["fetch", "--atomic", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", "--", remote, review.source + ":" + ref]);
-      const hash = (await runGit(this.root, ["rev-parse", "--verify", ref + "^{commit}"])).trim();
-      return { hash, ref, change: review.change, patchSet: review.patchSet };
+      if (expectedHash && !HASH.test(expectedHash)) throw new GitError("Gerrit 返回的提交编号无效。");
+      const temporary = "refs/git-workspace-studio-fetch/" + randomUUID();
+      try {
+        await runGit(this.root, ["fetch", "--atomic", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=", "--", remote, review.source + ":" + temporary]);
+        const hash = (await runGit(this.root, ["rev-parse", "--verify", temporary + "^{commit}"])).trim();
+        if (expectedHash && hash !== expectedHash) throw new GitError("此 remote 的 patch set 与 Gerrit 审核不一致，请核对项目和远程地址。");
+        const existing = await this.optionalRef(ref);
+        if (existing && existing !== hash) throw new GitError("这个 patch set 已保存为不同提交，已保留原引用。请核对远程仓库。");
+        await runGit(this.root, ["update-ref", ref, hash, existing ?? "0".repeat(hash.length)]);
+        return { hash, ref, change: review.change, patchSet: review.patchSet };
+      } finally { await runGit(this.root, ["update-ref", "-d", temporary]).catch(() => {}); }
     });
   }
 
@@ -234,7 +247,8 @@ export class GitRepository {
     const comparison: TeamInfo["comparison"] = { ref: ref && refs.some(item => item.fullName === ref) ? ref : null, ahead: null, behind: null, localOnly: [], otherOnly: [], limited: false };
     if (comparisonRef && !comparison.ref) throw new GitError("对比分支已不存在，请刷新后重选。");
     if (status.head && comparison.ref) {
-      const range = "HEAD..." + comparison.ref;
+      const target = refs.find(item => item.fullName === comparison.ref)!;
+      const range = status.head + "..." + target.hash;
       const [counts, localRaw, otherRaw] = await Promise.all([
         runGit(this.root, ["rev-list", "--left-right", "--count", range, "--"]),
         runGit(this.root, ["rev-list", "--left-only", "--max-count=3001", range, "--"]),
@@ -258,6 +272,17 @@ export class GitRepository {
   }
 
   async detail(hash: string): Promise<CommitDetail> {
+    if (!HASH.test(hash)) throw new GitError("请选择有效的完整提交编号。");
+    let detail = this.details.get(hash);
+    if (!detail) {
+      detail = this.readDetail(hash); this.details.set(hash, detail);
+      if (this.details.size > 64) this.details.delete(this.details.keys().next().value!);
+      detail.catch(() => { if (this.details.get(hash) === detail) this.details.delete(hash); });
+    }
+    return detail;
+  }
+
+  private async readDetail(hash: string): Promise<CommitDetail> {
     await this.assertCommit(hash);
     const [commit] = parseLog(await runGit(this.root, ["show", "--no-patch", "--decorate-refs-exclude=refs/git-workspace-studio/*", "--decorate-refs-exclude=refs/stash", "--format=%H%x00%P%x00%an%x00%aI%x00%s%x00%D", hash]));
     if (!commit) throw new GitError("找不到这个提交。");
@@ -271,9 +296,58 @@ export class GitRepository {
     return { commit, body: body.trimEnd(), files: parseFiles(raw).map(file => ({ ...file, ...stats.get(file.path) })), base };
   }
 
+  async compare(from: string, to: string): Promise<CommitComparison> {
+    if (!HASH.test(from) || !HASH.test(to)) throw new GitError("请选择两个有效的完整提交编号。");
+    const key = from + ":" + to;
+    let comparison = this.comparisons.get(key);
+    if (!comparison) {
+      comparison = this.readComparison(from, to); this.comparisons.set(key, comparison);
+      if (this.comparisons.size > 32) this.comparisons.delete(this.comparisons.keys().next().value!);
+      comparison.catch(() => { if (this.comparisons.get(key) === comparison) this.comparisons.delete(key); });
+    }
+    return comparison;
+  }
+
+  async preflight(target: string): Promise<ReviewPreflight> {
+    const [status, targetHash] = await Promise.all([this.status(), this.resolveRef(target)]);
+    if (!status.head) throw new GitError("当前分支还没有提交，请先创建提交再检查。");
+    const [counts, bases, raw] = await Promise.all([
+      runGit(this.root, ["rev-list", "--left-right", "--count", targetHash + "..." + status.head, "--"]),
+      runGit(this.root, ["merge-base", "--all", targetHash, status.head], { allowedCodes: [1] }),
+      runGit(this.root, ["log", "--reverse", "--topo-order", "--max-count=200", "-z", "--format=%H%x00%P%x00%an%x00%aI%x00%s%x00%B", targetHash + ".." + status.head, "--"]),
+    ]);
+    const [behind, total] = counts.trim().split(/\s+/).map(Number);
+    const values = raw.replace(/\0$/, "").split("\0");
+    const commits: ReviewPreflight["commits"] = [];
+    if (raw) for (let i = 0; i + 5 < values.length; i += 6) {
+      const [hash, parents, author, date, subject, body] = values.slice(i, i + 6);
+      if (!HASH.test(hash)) throw new GitError("无法解析提交检查结果。");
+      const changeIds = reviewIds(body), issues: string[] = [];
+      if (changeIds.length === 0) issues.push("缺少有效 Gerrit 审核标识");
+      if (changeIds.length > 1) issues.push("包含多个 Gerrit 审核标识");
+      const commit = { hash, parents: parents ? parents.split(" ") : [], author, date, subject, refs: [] };
+      if (commit.parents.length > 1) issues.push("合并提交，请核对 Gerrit 项目策略");
+      commits.push({ commit, changeIds, issues });
+    }
+    const ids = new Map<string, number>();
+    for (const item of commits) for (const id of new Set(item.changeIds)) ids.set(id, (ids.get(id) ?? 0) + 1);
+    for (const item of commits) if (item.changeIds.some(id => ids.get(id)! > 1)) item.issues.push("此检查范围内多个提交复用同一审核标识");
+    return { root: this.root, branch: status.branch, head: status.head, target, targetHash, mergeBases: bases.trim().split(/\r?\n/).filter(Boolean), total, behind, dirty: status.files.length, operation: status.operation, limited: total > 200, commits: commits.slice(0, 200) };
+  }
+
+  private async readComparison(from: string, to: string): Promise<CommitComparison> {
+    const [left, right] = await Promise.all([this.detail(from), this.detail(to)]);
+    const [raw, numstat] = await Promise.all([
+      runGit(this.root, ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "--find-renames", from, to, "--"]),
+      runGit(this.root, ["diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "--find-renames", from, to, "--"]),
+    ]);
+    const stats = parseNumstat(numstat);
+    return { from: left.commit, to: right.commit, files: parseFiles(raw).map(file => ({ ...file, ...stats.get(file.path) })) };
+  }
+
   async diff(request: DiffRequest): Promise<DiffContent> {
     const descriptor = await this.diffDescriptor(request);
-    const args = request.scope === "commit"
+    const args = request.scope === "range" ? ["diff", request.base!, request.hash!] : request.scope === "commit"
       ? descriptor.base ? ["diff", descriptor.base, request.hash!] : ["show", "--format=", "--root", request.hash!]
       : request.scope === "staged" ? ["diff", "--cached"] : ["diff"];
     const paths = [request.path]; if (descriptor.originalPath) paths.push(descriptor.originalPath);
@@ -292,6 +366,12 @@ export class GitRepository {
 
   async diffDescriptor(request: DiffRequest): Promise<{ base: string | null; originalPath?: string; deleted: boolean; added: boolean }> {
     validatePath(request.path);
+    if (request.scope === "range") {
+      const comparison = await this.compare(request.base ?? "", request.hash ?? "");
+      const file = comparison.files.find(item => item.path === request.path);
+      if (!file) throw new GitError("此文件不属于所选节点差异。");
+      return { base: comparison.from.hash, originalPath: file.originalPath, deleted: file.status === "D", added: file.status === "A" };
+    }
     if (request.scope === "commit") {
       if (!request.hash) throw new GitError("缺少提交编号。");
       const detail = await this.detail(request.hash); const file = detail.files.find(file => file.path === request.path);
@@ -502,6 +582,8 @@ export class GitRepository {
         currentCheckpoint.state = "failed"; currentCheckpoint.error = error instanceof Error ? error.message : String(error);
         await this.saveCheckpoint(currentCheckpoint); throw error;
       }
+      const target = await this.status();
+      if (target.head !== checkpoint.originalHead || target.branch !== checkpoint.originalBranch || target.files.length || target.operation) throw new GitError("恢复目标发生变化，已停止应用旧修改。请检查当前分支与恢复记录，备份仍保留。");
       if (checkpoint.stashHash) {
         checkpoint.state = "applying"; await this.saveCheckpoint(checkpoint);
         try { await runGit(this.root, ["stash", "apply", "--index", checkpoint.stashHash]); }
@@ -537,7 +619,7 @@ export class GitRepository {
         if (!file || !file.unstaged) throw new GitError("文件状态已变化，请刷新后重选。");
         paths.add(name); if (file.originalPath && /[RC]/.test(file.worktree)) paths.add(file.originalPath);
       }
-      await runGit(this.root, ["add", "--", ...paths]);
+      await runGit(this.root, ["add", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: [...paths].join("\0") + "\0" });
     });
   }
 
@@ -550,7 +632,8 @@ export class GitRepository {
         if (!file || !file.staged) throw new GitError("文件状态已变化，请刷新后重选。");
         paths.add(name); if (file.originalPath) paths.add(file.originalPath);
       }
-      await runGit(this.root, status.head ? ["restore", "--staged", "--", ...paths] : ["rm", "--cached", "--", ...paths]);
+      if (status.head) await runGit(this.root, ["restore", "--staged", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: [...paths].join("\0") + "\0" });
+      else await runGit(this.root, ["update-index", "--force-remove", "-z", "--stdin"], { input: [...paths].join("\0") + "\0" });
     });
   }
 
@@ -574,12 +657,17 @@ export class GitRepository {
       }
       await runGit(this.root, ["commit", "--file=-"], { input: message.trim() + "\n" });
       const hash = await this.optionalRef("HEAD"); if (!hash) throw new GitError("无法确认提交结果，请刷新查看历史。");
-      if (rework) { rework.completedHash = hash; await this.saveCheckpoint(rework); }
+      if (rework) {
+        rework.completedHash = hash;
+        try { await this.saveCheckpoint(rework); }
+        catch { this.commitWarnings.set(hash, "本地提交 " + hash.slice(0, 8) + " 已创建，但恢复记录更新失败。请检查 Git 历史与恢复目录后再操作，无需重复提交。"); }
+      }
       return hash;
     });
   }
 
   async reviewWarning(hash: string): Promise<string | null> {
+    if (this.commitWarnings.has(hash)) return this.commitWarnings.get(hash)!;
     const checkpoint = (await this.checkpoints()).find(item => item.completedHash === hash && item.rework);
     if (!checkpoint?.rework) return null;
     await this.assertCommit(hash);

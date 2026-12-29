@@ -7,10 +7,11 @@ const { execFileSync } = require("node:child_process");
 const root = path.resolve(__dirname, "..");
 execFileSync(process.execPath, [path.join(root, "scripts/make-preview.cjs")], { cwd: root, windowsHide: true });
 let browser;
+function launch() { const channel = process.env.PLAYWRIGHT_CHANNEL ?? (process.platform === "win32" ? "msedge" : ""); return chromium.launch({ headless: true, ...(channel && channel !== "chromium" ? { channel } : {}) }); }
 after(async () => { if (browser) await browser.close(); });
 
 test("webview preview supports search, commit selection, staging, submitting and recovery", async () => {
-  browser = await chromium.launch({ channel: "msedge", headless: true });
+  browser = await launch();
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: 1 });
   const errors = []; page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => route.request().url().startsWith("file:") ? route.continue() : route.abort());
@@ -49,7 +50,7 @@ test("webview preview supports search, commit selection, staging, submitting and
 });
 
 test("team view fetches, filters authors, compares branches and selects imported Gerrit patch sets", async () => {
-  if (!browser) browser = await chromium.launch({ channel: "msedge", headless: true });
+  if (!browser) browser = await launch();
   const page = await browser.newPage({ viewport: { width: 1440, height: 1050 }, deviceScaleFactor: 1 });
   const errors = []; page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => route.request().url().startsWith("file:") ? route.continue() : route.abort());
@@ -79,4 +80,80 @@ test("team view fetches, filters authors, compares branches and selects imported
   await page.setViewportSize({ width: 420, height: 950 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
   await page.close();
+});
+
+test("node comparison supports keyboard selection, reverse diffs and preflight dependency inspection", async () => {
+  if (!browser) browser = await launch();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const errors = []; page.on("pageerror", error => errors.push(error.message));
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href);
+  await page.getByLabel("文件差异", { exact: true }).waitFor();
+  const anchor = await page.locator(".commit-row.selected").getAttribute("id");
+  await page.getByRole("button", { name: "设为对比起点", exact: true }).click();
+  await page.locator(".commit-row.selected").focus(); await page.keyboard.press("ArrowDown");
+  await page.getByLabel("文件差异", { exact: true }).waitFor();
+  const target = await page.locator(".commit-row.selected").getAttribute("id");
+  assert.notEqual(target, anchor);
+  assert.equal(await page.evaluate(() => document.activeElement.id), target);
+  await page.getByRole("button", { name: "比较这两个节点", exact: true }).click();
+  await page.locator(".comparison-route").waitFor();
+  await page.getByLabel("文件差异", { exact: true }).waitFor();
+  assert.deepEqual(await page.locator(".comparison-route code").allTextContents(), [anchor.slice(7, 19), target.slice(7, 19)]);
+  await page.getByRole("button", { name: "交换对比方向", exact: true }).click();
+  await page.waitForFunction(hash => document.querySelector(".comparison-route code")?.textContent === hash, target.slice(7, 19));
+  await page.getByLabel("文件差异", { exact: true }).waitFor();
+  await page.screenshot({ path: path.join(root, "test-results/comparison.png"), fullPage: true });
+  await page.getByRole("button", { name: "提交前检查", exact: true }).click();
+  await page.getByRole("button", { name: "检查当前提交链", exact: true }).click();
+  await page.getByText("缺少有效 Gerrit 审核标识", { exact: true }).waitFor();
+  assert.equal(await page.getByText("此检查范围内多个提交复用同一审核标识", { exact: true }).count(), 2);
+  await page.screenshot({ path: path.join(root, "test-results/preflight.png"), fullPage: true });
+  await page.locator(".preflight-commit").first().click();
+  await page.getByLabel("文件差异", { exact: true }).waitFor();
+  assert.deepEqual(errors, []); await page.close();
+});
+
+test("Gerrit panel keeps pagination queries separate, compares selected versions and clears reconfigured data", async () => {
+  if (!browser) browser = await launch();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const errors = []; page.on("pageerror", error => errors.push(error.message));
+  await page.route("**/*", route => route.request().url().startsWith("file:") ? route.continue() : route.abort());
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href);
+  await page.getByLabel("文件差异", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Gerrit 审核", exact: true }).click();
+  await page.getByRole("button", { name: "配置 Gerrit 连接", exact: true }).click();
+  await page.getByRole("button", { name: "团队待审", exact: true }).click();
+  await page.locator(".review-card").nth(1).waitFor();
+  assert.equal(await page.locator(".review-card").count(), 2);
+  await page.getByLabel("Gerrit 审核查询", { exact: true }).fill("status:abandoned");
+  await page.getByRole("button", { name: "加载更多审核", exact: true }).click();
+  await page.locator(".review-card").nth(2).waitFor();
+  const listRequests = await page.evaluate(() => window.__gwsPreviewRequests.filter(request => request.command === "gerritList"));
+  assert.equal(listRequests.at(-1).query, "status:open"); assert.equal(listRequests.at(-1).offset, 2);
+  await page.getByRole("button", { name: "查询审核", exact: true }).click();
+  await page.getByText("已 Abandon", { exact: true }).last().waitFor();
+  await page.waitForFunction(() => document.querySelectorAll(".review-card").length === 1);
+  await page.getByRole("button", { name: "团队待审", exact: true }).click();
+  await page.getByLabel("审核 12345 的 patch set", { exact: true }).selectOption("2");
+  await page.getByLabel("审核 12345 的对比起点", { exact: true }).selectOption("1");
+  await page.setViewportSize({ width: 420, height: 950 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.screenshot({ path: path.join(root, "test-results/gerrit.png"), fullPage: true });
+  await page.locator(".review-card").first().getByRole("button", { name: "比较 Patch sets", exact: true }).click();
+  await page.getByLabel("文件差异", { exact: true }).waitFor();
+  const compareRequest = await page.evaluate(() => window.__gwsPreviewRequests.filter(request => request.command === "gerritCompare").at(-1));
+  assert.equal(compareRequest.patchSet, 2); assert.equal(compareRequest.fromPatchSet, 1);
+  await page.getByRole("button", { name: "Gerrit 审核", exact: true }).click();
+  assert.equal(await page.getByLabel("审核 12345 的 patch set", { exact: true }).inputValue(), "2");
+  await page.locator(".review-card").first().getByRole("button", { name: "导入此版本", exact: true }).click();
+  await page.locator(".detail-title").filter({ hasText: "同事待审的 Gerrit patch set" }).waitFor();
+  assert.equal(await page.getByLabel("历史分支范围", { exact: true }).inputValue(), "refs/git-workspace-reviews/origin/12345/2");
+  await page.getByRole("button", { name: "Gerrit 审核", exact: true }).click();
+  await page.getByRole("button", { name: "修改 Gerrit 连接", exact: true }).click();
+  await page.getByText("team/another-project", { exact: true }).waitFor();
+  assert.equal(await page.locator(".review-card").count(), 0);
+  await page.getByRole("button", { name: "断开此连接", exact: true }).click();
+  await page.getByRole("button", { name: "配置 Gerrit 连接", exact: true }).waitFor();
+  assert.deepEqual(errors, []); await page.close();
 });

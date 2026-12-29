@@ -23,7 +23,7 @@ const specs = [
 const commits = specs.map(([n, parents, subject, ref]) => ({ hash: hash(n), parents: parents.map(hash), subject, refs: ref ? [ref] : [], author: n % 3 === 0 ? "Workspace Team" : "You", date: "2026-12-" + String(22 + Math.floor(n / 3)).padStart(2, "0") + "T10:" + String(n * 3 % 60).padStart(2, "0") + ":00+08:00" }));
 const files = [{ path: "src/workspace/recovery.ts", status: "M", additions: 12, deletions: 3 }, { path: "src/components/history-panel.ts", status: "M", additions: 28, deletions: 7 }, { path: "test/recovery.test.ts", status: "A", additions: 54, deletions: 0 }];
 const patch = "diff --git a/src/workspace/recovery.ts b/src/workspace/recovery.ts\nindex 61df821..a7b1c2e 100644\n--- a/src/workspace/recovery.ts\n+++ b/src/workspace/recovery.ts\n@@ -18,8 +18,14 @@ export async function restoreWorkspace(id: string) {\n   const checkpoint = await findCheckpoint(id);\n   const current = await repository.status();\n \n-  await repository.switch(checkpoint.branch);\n+  // 返回之前，先保留当前工作现场\n+  await saveCheckpoint(current);\n+  await repository.switch(checkpoint.originalBranch);\n \n-  return { restored: true };\n+  if (checkpoint.stashHash) {\n+    await repository.applyStash(checkpoint.stashHash, {\n+      restoreIndex: true,\n+    });\n+  }\n+  return { restored: true, backupRetained: true };\n }";
-const state = { repositories: [{ root: "D:\\projects\\demo-repository", name: "demo-repository" }], maxLimit: 3000, snapshot: {
+const state = { version: "0.4.0", revision: 1, gerrit: null, repositories: [{ root: "D:\\projects\\demo-repository", name: "demo-repository" }], maxLimit: 3000, snapshot: {
   root: "D:\\projects\\demo-repository", name: "demo-repository", commits, limit: 150, historyRef: "all", hasMore: false, activeRework: null,
   refs: [{ name: "main", fullName: "refs/heads/main", hash: hash(12), kind: "branch" }, { name: "work/history-panel", fullName: "refs/heads/work/history-panel", hash: hash(15), kind: "branch" }, { name: "feat/commit-graph", fullName: "refs/heads/feat/commit-graph", hash: hash(13), kind: "branch" }, { name: "v0.1.0", fullName: "refs/tags/v0.1.0", hash: hash(7), kind: "tag" }],
   comparisonRef: "", team: { remotes: ["origin"], upstream: "refs/remotes/origin/main", lastFetch: null, comparison: { ref: "refs/remotes/origin/main", ahead: 3, behind: 0, localOnly: [hash(15), hash(14), hash(13)], otherOnly: [], limited: false } },
@@ -36,9 +36,23 @@ const state = { repositories: [{ root: "D:\\projects\\demo-repository", name: "d
 } };
 function shim(initial, commitFiles, examplePatch) {
   let state = structuredClone(initial), saved = {};
+  window.__gwsPreviewRequests = [];
   const allCommits = state.snapshot.commits;
   const remoteRef = { name: "origin/main", fullName: "refs/remotes/origin/main", hash: initial.snapshot.refs[0].hash, kind: "remote" };
   state.snapshot.refs.push(remoteRef);
+  function reviewHash(number, patchSet) { return number === 12345 && patchSet === 2 ? "c0de" + "0".repeat(36) : "d" + number.toString(16).padStart(35, "0") + String(patchSet).padStart(4, "0"); }
+  function review(number, status) {
+    return { number, changeId: "I" + reviewHash(number, 1), subject: number === 12345 ? "feat: 同事待审的 Gerrit patch set" : "fix: 团队审核示例 " + number, project: state.gerrit.project, branch: "main", status: status || "NEW", owner: "Workspace Team", updated: "2026-12-29 11:30:00", insertions: 94, deletions: 10, currentRevision: reviewHash(number, 3), revisions: [3, 2, 1].map(function (n) { return { hash: reviewHash(number, n), number: n, ref: "refs/changes/" + String(number).slice(-2) + "/" + number + "/" + n }; }), labels: [{ name: "Code-Review", value: status === "ABANDONED" ? "-1" : "+1" }, { name: "Verified", value: "通过" }] };
+  }
+  function importReview(number, patchSet) {
+    const hash = reviewHash(number, patchSet), ref = "refs/git-workspace-reviews/origin/" + number + "/" + patchSet;
+    if (!allCommits.some(function (c) { return c.hash === hash; })) {
+      allCommits.unshift({ hash, parents: [remoteRef.hash], subject: number === 12345 ? "feat: 同事待审的 Gerrit patch set" : "fix: 团队审核示例 " + number, author: "Workspace Team", date: "2026-12-29T11:35:00+08:00", refs: ["origin/" + number + "/" + patchSet] });
+      state.snapshot.refs.push({ name: "origin/" + number + "/" + patchSet, fullName: ref, hash, kind: "review" });
+    }
+    return { hash, ref };
+  }
+  function compare(from, to) { return { from: allCommits.find(function (c) { return c.hash === from; }), to: allCommits.find(function (c) { return c.hash === to; }), files: from === to ? [] : commitFiles }; }
   function ancestors(hash) {
     const seen = new Set(), queue = [hash], map = new Map(allCommits.map(function (c) { return [c.hash, c]; }));
     while (queue.length) { const value = queue.pop(); if (!value || seen.has(value)) continue; seen.add(value); const c = map.get(value); if (c) queue.push.apply(queue, c.parents); }
@@ -56,6 +70,7 @@ function shim(initial, commitFiles, examplePatch) {
     const included = ancestors(scope); s.commits = s.historyRef === "all" ? allCommits.slice() : allCommits.filter(function (c) { return included.has(c.hash); });
   }
   window.acquireVsCodeApi = function () { return { getState: function () { return saved; }, setState: function (value) { saved = value; }, postMessage: function (message) {
+    window.__gwsPreviewRequests.push(structuredClone(message));
     setTimeout(function () {
       const s = state.snapshot; let value = null;
       switch (message.command) {
@@ -76,7 +91,21 @@ function shim(initial, commitFiles, examplePatch) {
           }
           s.historyRef = ref; value = { message: "预览：已导入审核 12345 的 patch set 2；真实扩展会输入审核引用", selectedHash: hash, nextView: "history", state }; break;
         }
-        case "detail": { const commit = s.commits.find(function (c) { return c.hash === message.hash; }); value = { commit, body: commit.subject + "\n\n保存暂存区与未完成修改，让每次历史探索都能回到原点。", base: commit.parents[0] || null, files: commitFiles }; break; }
+        case "detail": { const commit = allCommits.find(function (c) { return c.hash === message.hash; }); value = { commit, body: commit.subject + "\n\n保存暂存区与未完成修改，让每次历史探索都能回到原点。", base: commit.parents[0] || null, files: commitFiles }; break; }
+        case "compare": value = { comparison: compare(message.from, message.to), nextView: "comparison" }; break;
+        case "preflight": {
+          const target = s.refs.find(function (ref) { return ref.fullName === message.target; });
+          value = { preflight: { root: s.root, branch: s.status.branch, head: s.status.head, target: message.target, targetHash: target.hash, mergeBases: [target.hash], total: 3, behind: 1, dirty: s.status.files.length, operation: null, limited: false, commits: allCommits.slice(0, 3).reverse().map(function (commit, index) { return { commit, changeIds: index === 0 ? [] : ["I" + "1".repeat(40)], issues: index === 0 ? ["缺少有效 Gerrit 审核标识"] : ["此检查范围内多个提交复用同一审核标识"] }; }) } }; break;
+        }
+        case "gerritConfigure": state.gerrit = { url: "https://gerrit.example.test", project: state.gerrit ? "team/another-project" : "team/demo", username: "preview-user" }; value = { state, nextView: "gerrit", message: "预览：已配置示例 Gerrit 连接" }; break;
+        case "gerritDisconnect": state.gerrit = null; value = state; break;
+        case "gerritList": {
+          const changes = message.query.includes("abandoned") ? [review(12347, "ABANDONED")] : message.offset ? [review(12348)] : [review(12345), review(12346)];
+          value = { gerritRoot: s.root, gerritPage: { changes, more: !message.query.includes("abandoned") && !message.offset, next: (message.offset || 0) + changes.length } }; break;
+        }
+        case "gerritOpen": value = { message: "预览：实际扩展会打开 Gerrit 审核页面" }; break;
+        case "gerritImport": { const imported = importReview(message.number, message.patchSet); s.historyRef = imported.ref; value = { state, selectedHash: imported.hash, nextView: "history", message: "预览：已导入所选版本" }; break; }
+        case "gerritCompare": { const from = importReview(message.number, message.fromPatchSet), to = importReview(message.number, message.patchSet); value = { state, comparison: compare(from.hash, to.hash), nextView: "comparison" }; break; }
         case "diff": value = { title: message.path, patch: examplePatch, binary: false }; break;
         case "stage": message.paths.forEach(function (p) { const f = s.status.files.find(function (f) { return f.path === p; }); f.staged = true; f.unstaged = false; f.index = f.index === "?" ? "A" : "M"; f.worktree = " "; }); value = { message: "示例文件已暂存" }; break;
         case "unstage": message.paths.forEach(function (p) { const f = s.status.files.find(function (f) { return f.path === p; }); f.staged = false; f.unstaged = true; f.index = " "; f.worktree = "M"; }); value = { message: "示例文件已取消暂存" }; break;
@@ -94,7 +123,7 @@ function shim(initial, commitFiles, examplePatch) {
         case "worktree": value = { message: "扩展内会选择父目录并创建真实 Git worktree；此处为界面预览。" }; break;
         case "nativeDiff": value = { message: "在编辑器安装扩展后，可打开原生左右对比。" }; break;
       }
-      updateSnapshot(); window.postMessage({ type: "response", requestId: message.requestId, value: structuredClone(value) }, "*");
+      state.revision++; updateSnapshot(); window.postMessage({ type: "response", requestId: message.requestId, value: structuredClone(value) }, "*");
       if (["stage", "unstage", "commit", "restore"].includes(message.command)) window.postMessage({ type: "state", value: structuredClone(state) }, "*");
     }, 80);
   } }; };

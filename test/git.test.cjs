@@ -32,6 +32,11 @@ test("unborn repository supports stage, unstage and first commit", async () => {
   await fs.writeFile(path.join(root, "首次 文件.txt"), "hello\n");
   await repo.stage(["首次 文件.txt"]); assert.equal((await repo.status()).files[0].staged, true);
   await repo.unstage(["首次 文件.txt"]); assert.equal((await repo.status()).files[0].index, "?");
+  await repo.stage(["首次 文件.txt"]);
+  await fs.writeFile(path.join(root, "首次 文件.txt"), "hello\nfurther editing\n");
+  await repo.unstage(["首次 文件.txt"]);
+  assert.equal(await fs.readFile(path.join(root, "首次 文件.txt"), "utf8"), "hello\nfurther editing\n");
+  await fs.writeFile(path.join(root, "首次 文件.txt"), "hello\n");
   await repo.stage(["首次 文件.txt"]); const hash = await repo.commit("第一次提交\n\n保留中文与换行。");
   const detail = await repo.detail(hash); assert.equal(detail.base, null); assert.equal(detail.files[0].path, "首次 文件.txt");
   assert.equal(detail.files[0].additions, 1); assert.equal(detail.files[0].deletions, 0);
@@ -119,6 +124,10 @@ test("history and commit diffs preserve merges, renames and Chinese paths", asyn
   assert.match((await repo.diff({ scope: "commit", hash: rename, path: "改名 功能.txt" })).patch, /rename from/);
   assert.equal((await repo.history(1)).length, 1); assert.equal((await repo.history(20, "refs/heads/feature"))[0].hash, feature);
   await assert.rejects(repo.diff({ scope: "commit", hash: merge, path: "not-in-commit.txt" }), /不属于/);
+  const tree = (await runGit(root, ["rev-parse", "HEAD^{tree}"])).trim();
+  const metadata = (await runGit(root, ["commit-tree", tree], { input: "internal metadata\n" })).trim();
+  for (const ref of ["refs/notes/example", "refs/git-workspace-studio-fetch/temporary", "refs/git-workspace-studio/example/head"]) await runGit(root, ["update-ref", ref, metadata]);
+  assert.ok(!(await repo.history()).some(commit => commit.hash === metadata));
 });
 
 test("moved original branches refuse automatic restoration and retain all backups", async () => {
@@ -226,4 +235,81 @@ test("selecting a historical node restores its exact tree and new commits start 
   await repo.restore(checkpoint.id, true);
   assert.equal(await head(root), newer); assert.equal(await fs.readFile(path.join(root, "file.txt"), "utf8"), "current unfinished edit\n");
   assert.equal(await fs.readFile(path.join(root, "later.txt"), "utf8"), "only in newer commit\n");
+});
+
+test("comparing arbitrary nodes supports rename, deletion, reverse and empty ranges", async () => {
+  const { repo, root } = await setup(); const initial = await head(root);
+  await fs.writeFile(path.join(root, "added.txt"), "added\n"); await repo.stage(["added.txt"]); const added = await repo.commit("add file");
+  await runGit(root, ["mv", "file.txt", "renamed.txt"]); await repo.commit("rename file");
+  await runGit(root, ["rm", "added.txt"]); const last = await repo.commit("delete added file");
+  const comparison = await repo.compare(initial, last);
+  assert.equal(comparison.from.hash, initial); assert.equal(comparison.to.hash, last);
+  assert.equal(comparison.files.length, 1); assert.equal(comparison.files[0].originalPath, "file.txt");
+  const diff = await repo.diff({ scope: "range", base: initial, hash: last, path: "renamed.txt" });
+  assert.match(diff.patch, /rename from file.txt/);
+  const deletion = await repo.diffDescriptor({ scope: "range", base: added, hash: last, path: "added.txt" });
+  assert.equal(deletion.deleted, true);
+  assert.equal((await repo.compare(last, added)).files.find(file => file.path === "added.txt").status, "A");
+  assert.deepEqual((await repo.compare(last, last)).files, []);
+  await assert.rejects(repo.compare("--all", last), /有效/);
+  await assert.rejects(repo.diff({ scope: "range", base: initial, hash: last, path: "missing" }), /不属于/);
+});
+
+test("staging more than a Windows command line of literal paths uses stdin and preserves further edits", async () => {
+  const { repo, root } = await setup(false);
+  const names = Array.from({ length: 350 }, (_, i) => "file-" + i + "-" + "x".repeat(100) + ".txt");
+  assert.ok(names.join(" ").length > 32767);
+  await Promise.all(names.map(name => fs.writeFile(path.join(root, name), "staged\n")));
+  await repo.stage(names);
+  await fs.writeFile(path.join(root, names[0]), "staged\nmodified later\n");
+  await repo.unstage(names);
+  assert.equal((await repo.status()).files.filter(file => file.staged).length, 0);
+  assert.equal(await fs.readFile(path.join(root, names[0]), "utf8"), "staged\nmodified later\n");
+  await repo.stage(names); await repo.commit("large path batch");
+  await Promise.all(names.map(name => fs.appendFile(path.join(root, name), "another line\n")));
+  await repo.stage(names); await repo.unstage(names);
+  assert.equal((await repo.status()).files.filter(file => file.staged).length, 0);
+  assert.match(await fs.readFile(path.join(root, names[0]), "utf8"), /another line/);
+});
+
+test("review preflight detects dependency divergence, missing and reused IDs without altering the working scene", async () => {
+  const { repo, root } = await setup(); const initial = await head(root);
+  const tree = (await runGit(root, ["rev-parse", "HEAD^{tree}"])).trim();
+  const id = "I" + "1".repeat(40);
+  async function make(message, parents = [initial]) { return (await runGit(root, ["commit-tree", tree, ...parents.flatMap(hash => ["-p", hash])], { input: message + "\n" })).trim(); }
+  const first = await make("first\n\nChange-Id: " + id);
+  const second = await make("second\n\nChange-Id: " + id, [first]);
+  const missing = await make("missing id", [second]);
+  const side = await make("side\n\nChange-Id: I" + "2".repeat(40));
+  const merged = await make("merge\n\nChange-Id: I" + "3".repeat(40), [missing, side]);
+  const advanced = await make("upstream moved");
+  await runGit(root, ["branch", "review-chain", merged]);
+  await runGit(root, ["update-ref", "refs/heads/main", advanced]);
+  await runGit(root, ["switch", "review-chain"]);
+  await fs.writeFile(path.join(root, "file.txt"), "staged\n"); await repo.stage(["file.txt"]);
+  await fs.writeFile(path.join(root, "file.txt"), "staged\nworking\n");
+  const before = { status: await repo.status(), index: await runGit(root, ["show", ":file.txt"]), content: await fs.readFile(path.join(root, "file.txt"), "utf8") };
+  const report = await repo.preflight("refs/heads/main");
+  assert.equal(report.total, 5); assert.equal(report.behind, 1); assert.equal(report.dirty, 1); assert.equal(report.limited, false);
+  assert.deepEqual(report.mergeBases, [initial]); assert.equal(report.head, merged); assert.equal(report.targetHash, advanced);
+  assert.match(report.commits.find(item => item.commit.hash === missing).issues.join(), /缺少/);
+  for (const hash of [first, second]) assert.match(report.commits.find(item => item.commit.hash === hash).issues.join(), /复用/);
+  assert.match(report.commits.find(item => item.commit.hash === merged).issues.join(), /合并提交/);
+  assert.equal(report.commits.at(-1).commit.hash, merged);
+  assert.deepEqual({ status: await repo.status(), index: await runGit(root, ["show", ":file.txt"]), content: await fs.readFile(path.join(root, "file.txt"), "utf8") }, before);
+  await assert.rejects(repo.preflight("--all"), /不存在/);
+  assert.equal((await repo.preflight("refs/heads/review-chain")).total, 0);
+  const unrelated = await make("unrelated root", []); await runGit(root, ["branch", "unrelated", unrelated]);
+  assert.deepEqual((await repo.preflight("refs/heads/unrelated")).mergeBases, []);
+});
+
+test("review preflight bounds long histories and includes the current HEAD", async () => {
+  const { repo, root } = await setup(); const initial = await head(root);
+  let stream = "";
+  for (let i = 1; i <= 205; i++) { const message = "review " + i + "\n\nChange-Id: I" + i.toString(16).padStart(40, "0") + "\n"; stream += "commit refs/heads/long-review\ncommitter Test <test@example.test> " + (1700000000 + i) + " +0000\ndata " + Buffer.byteLength(message) + "\n" + message + (i === 1 ? "from " + initial + "\n" : "") + "\n"; }
+  await runGit(root, ["fast-import", "--quiet"], { input: stream }); await runGit(root, ["switch", "long-review"]);
+  const report = await repo.preflight("refs/heads/main");
+  assert.equal(report.total, 205); assert.equal(report.limited, true); assert.equal(report.commits.length, 200);
+  assert.equal(report.commits[0].commit.subject, "review 6"); assert.equal(report.commits.at(-1).commit.hash, await head(root));
+  assert.ok(report.commits.every(item => item.issues.length === 0));
 });

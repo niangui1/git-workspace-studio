@@ -1,10 +1,12 @@
 import * as vscode from "vscode";
 import * as path from "node:path";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { GitError, GitRepository } from "./git";
 import { reviewIds } from "./gerrit";
 import { parseReviewRef } from "./team";
-import type { DiffRequest, DiffScope, ReviewMode, Snapshot } from "./types";
+import { GerritClient, normalizeGerritUrl } from "./gerrit-client";
+import type { GerritConnection } from "./gerrit-client";
+import type { DiffRequest, DiffScope, ReviewMode } from "./types";
 
 interface BuiltinRepository { rootUri: vscode.Uri; state: { onDidChange: vscode.Event<void> } }
 interface BuiltinGit { repositories: BuiltinRepository[]; onDidOpenRepository: vscode.Event<BuiltinRepository>; onDidCloseRepository: vscode.Event<BuiltinRepository> }
@@ -42,6 +44,10 @@ class Studio implements vscode.Disposable {
   private api?: BuiltinGit;
   private refreshing?: ReturnType<typeof setTimeout>;
   private busy = false;
+  private stateRevision = 0;
+  private virtualRevision = 0;
+  private readonly directoryRoots = new Map<string, string>();
+  private readonly watches = new Map<string, vscode.Disposable>();
   private readonly subscriptions: vscode.Disposable[] = [];
   private readonly log = vscode.window.createOutputChannel("Git Workspace Studio");
   private statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 8);
@@ -74,14 +80,22 @@ class Studio implements vscode.Disposable {
       if (this.api) {
         for (const repository of this.api.repositories) this.watch(repository);
         this.subscriptions.push(this.api.onDidOpenRepository(repository => { this.watch(repository); this.scheduleRefresh(); }));
-        this.subscriptions.push(this.api.onDidCloseRepository(repository => { this.repositories.delete(repository.rootUri.fsPath); this.scheduleRefresh(); }));
+        this.subscriptions.push(this.api.onDidCloseRepository(repository => {
+          const key = this.directoryKey(repository.rootUri.fsPath); const root = this.directoryRoots.get(key);
+          if (root) this.repositories.delete(root);
+          this.directoryRoots.delete(key); this.watches.get(key)?.dispose(); this.watches.delete(key); this.scheduleRefresh();
+        }));
       }
       await this.discover();
     } catch (error) { this.log.appendLine("初始化：" + this.errorText(error)); }
     this.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => this.scheduleRefresh()));
   }
 
-  private watch(repository: BuiltinRepository): void { this.subscriptions.push(repository.state.onDidChange(() => this.scheduleRefresh())); }
+  private directoryKey(directory: string): string { const key = path.resolve(directory); return process.platform === "win32" ? key.toLowerCase() : key; }
+  private watch(repository: BuiltinRepository): void {
+    const key = this.directoryKey(repository.rootUri.fsPath);
+    if (!this.watches.has(key)) this.watches.set(key, repository.state.onDidChange(() => this.scheduleRefresh()));
+  }
   private scheduleRefresh(): void {
     if (this.refreshing) clearTimeout(this.refreshing);
     this.refreshing = setTimeout(() => {
@@ -96,8 +110,9 @@ class Studio implements vscode.Disposable {
       ...(vscode.workspace.workspaceFolders ?? []).filter(folder => folder.uri.scheme === "file").map(folder => folder.uri.fsPath),
     ]);
     await Promise.all([...directories].map(async directory => {
-      if (this.repositories.has(directory)) return;
-      try { const repository = await GitRepository.open(directory); this.repositories.set(repository.root, repository); }
+      const key = this.directoryKey(directory); const known = this.directoryRoots.get(key);
+      if (known && this.repositories.has(known)) return;
+      try { const repository = await GitRepository.open(directory); this.repositories.set(repository.root, repository); this.directoryRoots.set(key, repository.root); }
       catch { /* A workspace folder is not necessarily a Git repository. */ }
     }));
     if (!this.selected || !this.repositories.has(this.selected)) {
@@ -118,15 +133,18 @@ class Studio implements vscode.Disposable {
     if (!repository) throw new GitError("请先打开一个 Git 仓库。"); return repository;
   }
 
-  private async state(): Promise<{ repositories: { root: string; name: string }[]; snapshot: Snapshot | null; maxLimit: number }> {
+  private async state() {
+    const revision = ++this.stateRevision;
     await this.discover();
     const repository = this.selected ? this.repositories.get(this.selected) : undefined;
+    let historyRef = this.historyRef, comparisonRef = this.comparisonRef; const limit = this.limit;
     if (repository) {
       const refs = await repository.refs();
-      if (this.historyRef !== "all" && this.historyRef !== "HEAD" && !refs.some(ref => ref.fullName === this.historyRef)) this.historyRef = "all";
-      if (this.comparisonRef && !refs.some(ref => ref.fullName === this.comparisonRef)) this.comparisonRef = "";
+      if (historyRef !== "all" && historyRef !== "HEAD" && !refs.some(ref => ref.fullName === historyRef)) historyRef = "all";
+      if (comparisonRef && !refs.some(ref => ref.fullName === comparisonRef)) comparisonRef = "";
     }
-    return { repositories: [...this.repositories.values()].map(repository => ({ root: repository.root, name: path.basename(repository.root) })), snapshot: repository ? await repository.snapshot(this.limit, this.historyRef, this.comparisonRef) : null, maxLimit: 3000 };
+    const snapshot = repository ? await repository.snapshot(limit, historyRef, comparisonRef) : null;
+    return { revision, repositories: [...this.repositories.values()].map(repository => ({ root: repository.root, name: path.basename(repository.root) })), snapshot, maxLimit: 3000, version: this.context.extension.packageJSON.version as string, gerrit: repository ? this.connection(repository) : null };
   }
 
   async open(): Promise<void> {
@@ -144,6 +162,7 @@ class Studio implements vscode.Disposable {
 
   async refresh(): Promise<void> {
     if (!this.panel) return;
+    if (this.busy) { this.scheduleRefresh(); return; }
     try { await this.panel.webview.postMessage({ type: "state", value: await this.state() }); }
     catch (error) { await this.panel.webview.postMessage({ type: "error", message: this.errorText(error) }); }
   }
@@ -153,22 +172,29 @@ class Studio implements vscode.Disposable {
     const message = raw as Message;
     if (!Number.isSafeInteger(message.requestId) || typeof message.command !== "string") return;
     if (!vscode.workspace.isTrusted) return;
-    const mutations = ["continue", "worktree", "restore", "stage", "unstage", "commit", "rework", "fetchTeam", "fetchReview"];
+    if (typeof message.repository === "string" && message.repository !== this.selected) { await this.reply(message.requestId, undefined, "仓库已切换，请在当前仓库重试。"); return; }
+    const mutations = ["continue", "worktree", "restore", "stage", "unstage", "commit", "rework", "fetchTeam", "fetchReview", "gerritImport", "gerritCompare"];
     const mutation = mutations.includes(message.command);
-    if (this.busy && (mutation || ["selectRepository", "addRepository", "historyRef", "comparisonRef", "loadMore"].includes(message.command))) { await this.reply(message.requestId, undefined, "另一个操作尚未完成，请稍候。"); return; }
-    if (mutation) this.busy = true;
+    const exclusive = mutation || ["selectRepository", "addRepository", "historyRef", "comparisonRef", "loadMore", "gerritConfigure", "gerritDisconnect"].includes(message.command);
+    if (this.busy && !["detail", "diff", "copyHash", "showLog"].includes(message.command)) { await this.reply(message.requestId, undefined, "另一个操作尚未完成，请稍候。"); return; }
+    if (exclusive) this.busy = true;
     try {
-      const value = await this.dispatch(message);
-      await this.reply(message.requestId, value);
+      let value = await this.dispatch(message);
       if (mutation) {
         await vscode.commands.executeCommand("git.refresh").then(undefined, () => {});
-        await this.refresh();
+        if (!(value && typeof value === "object" && "state" in value)) {
+          try { value = { ...(value && typeof value === "object" ? value : {}), state: await this.state() }; }
+          catch { value = { ...(value && typeof value === "object" ? value : {}), warning: "操作已完成，但界面刷新失败。请使用本地刷新查看实际结果，无需重复操作。" }; }
+        }
       }
+      if (exclusive) this.busy = false;
+      await this.reply(message.requestId, value);
     } catch (error) {
       this.log.appendLine(new Date().toISOString() + " " + message.command + ": " + this.errorText(error));
+      if (mutation) { try { await this.panel?.webview.postMessage({ type: "state", value: await this.state() }); } catch { /* The original operation error remains authoritative. */ } }
+      if (exclusive) this.busy = false;
       await this.reply(message.requestId, undefined, this.errorText(error));
-      if (mutation) await this.refresh();
-    } finally { if (mutation) this.busy = false; }
+    } finally { if (exclusive) this.busy = false; }
   }
 
   private async reply(requestId: number, value?: unknown, error?: string): Promise<void> { await this.panel?.webview.postMessage({ type: "response", requestId, value, error }); }
@@ -196,18 +222,41 @@ class Studio implements vscode.Disposable {
       case "fetchReview": return this.fetchReview();
       case "loadMore": this.limit = Math.min(3000, this.limit + this.pageSize()); return this.state();
       case "detail": return this.repository().detail(text(message.hash, "提交编号"));
+      case "compare": return { comparison: await this.repository().compare(text(message.from, "起始提交"), text(message.to, "目标提交")), nextView: "comparison" };
+      case "preflight": return { preflight: await this.repository().preflight(text(message.target, "审核目标分支", 512)) };
       case "diff": return this.repository().diff(this.diffRequest(message));
       case "nativeDiff": await this.nativeDiff(this.diffRequest(message)); return null;
       case "continue": return this.continueFrom(text(message.hash, "提交编号"), false);
       case "rework": return this.rework(text(message.hash, "提交编号"));
       case "worktree": return this.continueFrom(text(message.hash, "提交编号"), true);
+      case "gerritConfigure": return this.configureGerrit();
+      case "gerritDisconnect": {
+        const repository = this.repository(); const connections = { ...this.context.workspaceState.get<Record<string, GerritConnection>>("gerritConnections", {}) };
+        delete connections[repository.root]; await this.context.workspaceState.update("gerritConnections", connections);
+        await this.context.secrets.delete(this.secretKey(repository)); return this.state();
+      }
+      case "gerritList": {
+        const repository = this.repository(); const client = await this.gerritClient(repository);
+        const offset = message.offset ?? 0; if (!Number.isSafeInteger(offset)) throw new GitError("分页参数无效。");
+        return { gerritPage: await client.changes(text(message.query ?? "status:open", "审核查询", 1000), offset as number), gerritRoot: repository.root };
+      }
+      case "gerritOpen": {
+        const client = await this.gerritClient(this.repository());
+        if (!Number.isSafeInteger(message.number)) throw new GitError("审核编号无效。");
+        await vscode.env.openExternal(vscode.Uri.parse(client.changeUrl(message.number as number))); return null;
+      }
+      case "gerritImport": case "gerritCompare": return this.importGerrit(message);
       case "restore": return this.restore(text(message.id, "恢复编号"));
       case "stage": await this.saveEditors(); await this.repository().stage(names(message.paths)); return { message: "已暂存所选文件" };
       case "unstage": await this.repository().unstage(names(message.paths)); return { message: "已取消暂存，文件修改已保留" };
       case "commit": {
         await this.saveEditors();
-        const hash = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "正在提交（会执行仓库现有钩子和签名配置）" }, () => this.repository().commit(text(message.message, "提交说明", 20_000)));
-        return { message: "提交成功 · " + hash.slice(0, 8), hash, warning: await this.repository().reviewWarning(hash) };
+        const repository = this.repository();
+        const hash = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "正在提交（会执行仓库现有钩子和签名配置）" }, () => repository.commit(text(message.message, "提交说明", 20_000)));
+        let warning: string | null;
+        try { warning = await repository.reviewWarning(hash); }
+        catch { warning = "本地提交 " + hash.slice(0, 8) + " 已创建，但审核标识检查未完成。请刷新历史并检查提交说明，无需重复提交。"; }
+        return { message: "提交成功 · " + hash.slice(0, 8), hash, warning };
       }
       case "copyHash": await vscode.env.clipboard.writeText(text(message.hash, "提交编号")); return { message: "已复制提交编号" };
       case "showLog": this.log.show(); return null;
@@ -217,14 +266,66 @@ class Studio implements vscode.Disposable {
 
   private diffRequest(message: Message): DiffRequest {
     const scope = text(message.scope, "差异范围");
-    if (!["commit", "staged", "working"].includes(scope)) throw new GitError("无效的差异范围。");
-    return { scope: scope as DiffScope, path: text(message.path, "文件路径", 4096), hash: message.hash === undefined ? undefined : text(message.hash, "提交编号") };
+    if (!["commit", "staged", "working", "range"].includes(scope)) throw new GitError("无效的差异范围。");
+    return { scope: scope as DiffScope, path: text(message.path, "文件路径", 4096), hash: message.hash === undefined ? undefined : text(message.hash, "提交编号"), base: message.base === undefined ? undefined : text(message.base, "对比起点") };
   }
 
   private async saveEditors(): Promise<void> {
     const repository = this.repository();
     const dirty = vscode.workspace.textDocuments.filter(document => document.isDirty && document.uri.scheme === "file" && this.isInside(repository.root, document.uri.fsPath));
     for (const document of dirty) if (!await document.save()) throw new GitError("文件尚未保存，操作已取消。");
+  }
+
+  private connection(repository: GitRepository): GerritConnection | null {
+    return this.context.workspaceState.get<Record<string, GerritConnection>>("gerritConnections", {})[repository.root] ?? null;
+  }
+
+  private secretKey(repository: GitRepository): string { return "gerrit-http-" + createHash("sha256").update(repository.root).digest("hex"); }
+
+  private async gerritClient(repository: GitRepository): Promise<GerritClient> {
+    const connection = this.connection(repository); if (!connection) throw new GitError("请先配置此仓库的 Gerrit 连接。");
+    return new GerritClient(connection, await this.context.secrets.get(this.secretKey(repository)));
+  }
+
+  private async configureGerrit(): Promise<unknown> {
+    const repository = this.repository(); const current = this.connection(repository);
+    const url = await vscode.window.showInputBox({ title: "Gerrit 连接 · 服务器地址", value: current?.url ?? "", placeHolder: "https://gerrit.example.com", ignoreFocusOut: true, validateInput: value => { try { normalizeGerritUrl(value); return undefined; } catch (error) { return this.errorText(error); } } });
+    if (!url) return { cancelled: true };
+    const project = await vscode.window.showInputBox({ title: "Gerrit 连接 · 项目名称", value: current?.project ?? "", prompt: "Gerrit 中的完整项目名，例如 team/app。审核查询仅限这个项目。", ignoreFocusOut: true, validateInput: value => !value.trim() || value.length > 500 || /[\r\n\0]/.test(value) ? "请填写有效项目名。" : undefined });
+    if (!project) return { cancelled: true };
+    const username = await vscode.window.showInputBox({ title: "Gerrit 连接 · HTTP 用户名", value: current?.username ?? "", prompt: "公开项目可留空并匿名读取；私有项目填写 HTTP 用户名。", ignoreFocusOut: true, validateInput: value => /[:\r\n\0]/.test(value) ? "用户名不能包含冒号或换行。" : undefined });
+    if (username === undefined) return { cancelled: true };
+    let password: string | undefined;
+    if (username) {
+      const reusable = current?.url === normalizeGerritUrl(url) && current.username === username ? await this.context.secrets.get(this.secretKey(repository)) : undefined;
+      password = await vscode.window.showInputBox({ title: "Gerrit 连接 · HTTP 密码", password: true, prompt: reusable ? "输入新 HTTP 密码；留空继续使用已保存的密码。" : "使用 Gerrit 设置中的 HTTP 密码，将保存到编辑器 SecretStorage。", ignoreFocusOut: true });
+      if (password === undefined) return { cancelled: true };
+      password = password || reusable;
+      if (!password) throw new GitError("请填写 Gerrit HTTP 密码。");
+    }
+    const connection = { url: normalizeGerritUrl(url), project: project.trim(), username: username.trim() };
+    new GerritClient(connection, password);
+    if (password) await this.context.secrets.store(this.secretKey(repository), password); else await this.context.secrets.delete(this.secretKey(repository));
+    await this.context.workspaceState.update("gerritConnections", { ...this.context.workspaceState.get<Record<string, GerritConnection>>("gerritConnections", {}), [repository.root]: connection });
+    return { message: "已保存此仓库的 Gerrit 连接，点击查询读取审核", state: await this.state(), nextView: "gerrit" };
+  }
+
+  private async importGerrit(message: Message): Promise<unknown> {
+    if (!Number.isSafeInteger(message.number) || !Number.isSafeInteger(message.patchSet) || (message.command === "gerritCompare" && !Number.isSafeInteger(message.fromPatchSet))) throw new GitError("审核或 patch set 编号无效。");
+    const repository = this.repository(); const client = await this.gerritClient(repository);
+    const change = await client.change(message.number as number);
+    const revision = change.revisions.find(item => item.number === message.patchSet);
+    const previous = message.command === "gerritCompare" ? change.revisions.find(item => item.number === message.fromPatchSet) : null;
+    if (!revision || (message.command === "gerritCompare" && !previous)) throw new GitError("所选 patch set 已不可读取，请重新查询审核。");
+    const remote = await this.pickRemote(repository); if (!remote) return { cancelled: true };
+    const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "导入 Gerrit 审核 " + change.number + " 的所选版本" }, async () => {
+      const target = await repository.fetchReview(remote, revision.ref, revision.hash);
+      if (previous) await repository.fetchReview(remote, previous.ref, previous.hash);
+      return target;
+    });
+    if (previous) return { comparison: await repository.compare(previous.hash, revision.hash), nextView: "comparison", message: "已比较 patch set " + previous.number + " → " + revision.number };
+    this.historyRef = result.ref; this.limit = this.pageSize();
+    return { message: "已导入审核 " + change.number + " · patch set " + revision.number, selectedHash: revision.hash, nextView: "history" };
   }
 
   private async pickRemote(repository: GitRepository): Promise<string | undefined> {
@@ -239,7 +340,7 @@ class Studio implements vscode.Disposable {
     if (!remote) return { cancelled: true };
     const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "正在从 " + remote + " 获取团队分支更新" }, () => repository.fetchTeam(remote));
     this.historyRef = "all";
-    return { message: "已获取 " + remote + " · " + result.changedBranches + " 个远程跟踪分支更新", nextView: "history", state: await this.state() };
+    return { message: "已获取 " + remote + " · " + result.changedBranches + " 个远程跟踪分支更新", nextView: "history" };
   }
 
   private async fetchReview(): Promise<unknown> {
@@ -251,7 +352,7 @@ class Studio implements vscode.Disposable {
     if (!input) return { cancelled: true };
     const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "正在从 " + remote + " 导入 Gerrit patch set" }, () => repository.fetchReview(remote, input));
     this.historyRef = result.ref; this.limit = this.pageSize();
-    return { message: "已导入审核 " + result.change + " · patch set " + result.patchSet + "，点选节点可查看变更", selectedHash: result.hash, nextView: "history", state: await this.state() };
+    return { message: "已导入审核 " + result.change + " · patch set " + result.patchSet + "，点选节点可查看变更", selectedHash: result.hash, nextView: "history" };
   }
 
   private async continueFrom(hash: string, worktree: boolean): Promise<unknown> {
@@ -323,18 +424,18 @@ class Studio implements vscode.Disposable {
     }, "保存现场并重新编辑");
     if (!choice) return { cancelled: true };
     await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "将历史提交变更放回暂存区" }, () => repository.reworkCommit(hash, branch, mode.mode, true, baseHash));
-    return { message: "已将所选提交的改动放入暂存区，请修改后重新暂存并提交", nextView: "workspace", state: await this.state() };
+    return { message: "已将所选提交的改动放入暂存区，请修改后重新暂存并提交", nextView: "workspace" };
   }
 
   private virtualUri(repository: GitRepository, ref: string, file: string): vscode.Uri {
-    return vscode.Uri.from({ scheme: "gws-content", path: "/" + file, query: new URLSearchParams({ repo: repository.root, ref, path: file }).toString() });
+    return vscode.Uri.from({ scheme: "gws-content", path: "/" + file, query: new URLSearchParams({ repo: repository.root, ref, path: file, ...(ref === "INDEX" ? { revision: String(++this.virtualRevision) } : {}) }).toString() });
   }
 
   private async nativeDiff(request: DiffRequest): Promise<void> {
     const repository = this.repository(); const descriptor = await repository.diffDescriptor(request);
     const previousPath = descriptor.originalPath ?? request.path;
     let left: vscode.Uri; let right: vscode.Uri;
-    if (request.scope === "commit") {
+    if (request.scope === "commit" || request.scope === "range") {
       left = this.virtualUri(repository, descriptor.added || !descriptor.base ? "EMPTY" : descriptor.base, previousPath);
       right = this.virtualUri(repository, descriptor.deleted ? "EMPTY" : request.hash!, request.path);
     } else if (request.scope === "staged") {
@@ -344,7 +445,7 @@ class Studio implements vscode.Disposable {
       left = this.virtualUri(repository, descriptor.added ? "EMPTY" : "INDEX", previousPath);
       right = descriptor.deleted ? this.virtualUri(repository, "EMPTY", request.path) : vscode.Uri.file(path.join(repository.root, ...request.path.split("/")));
     }
-    await vscode.commands.executeCommand("vscode.diff", left, right, path.basename(request.path) + " · " + (request.scope === "commit" ? request.hash!.slice(0, 8) : request.scope === "staged" ? "暂存区" : "工作区"), { preview: true });
+    await vscode.commands.executeCommand("vscode.diff", left, right, path.basename(request.path) + " · " + (request.scope === "range" ? request.base!.slice(0, 8) + " → " + request.hash!.slice(0, 8) : request.scope === "commit" ? request.hash!.slice(0, 8) : request.scope === "staged" ? "暂存区" : "工作区"), { preview: true });
   }
 
   private html(webview: vscode.Webview): string {
@@ -357,7 +458,7 @@ class Studio implements vscode.Disposable {
       '<script nonce="' + nonce + '" src="' + resource("graph.js") + '"></script><script nonce="' + nonce + '" src="' + resource("main.js") + '"></script></body></html>';
   }
 
-  dispose(): void { if (this.refreshing) clearTimeout(this.refreshing); this.panel?.dispose(); for (const item of this.subscriptions) item.dispose(); }
+  dispose(): void { if (this.refreshing) clearTimeout(this.refreshing); this.panel?.dispose(); for (const item of this.watches.values()) item.dispose(); for (const item of this.subscriptions) item.dispose(); }
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
