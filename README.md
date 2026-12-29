@@ -11,13 +11,13 @@
 从 [GitHub Releases](https://github.com/niangui1/git-workspace-studio/releases) 下载对应版本的 VSIX 安装包；同一版本提供 SHA-256 校验文件。源码本地打包的安装包保存在 release/ 目录。
 
 1. 在编辑器的扩展页点击右上角 `…`，选择 **从 VSIX 安装…**。
-2. 选择下载的 `git-workspace-studio-0.5.0.vsix`。
+2. 选择下载的 `git-workspace-studio-0.5.1.vsix`。
 3. 打开任意 Git 仓库，点击左侧 Git Workspace Studio 图标，再点击 **打开 Git 提交工作室**。也可使用底部 **Git Studio**，或命令面板中的 **Git Workspace Studio: 打开提交工作室**。
 
 安装到 VS Code 也可以运行：
 
 ~~~powershell
-code --install-extension ./git-workspace-studio-0.5.0.vsix
+code --install-extension ./git-workspace-studio-0.5.1.vsix
 ~~~
 
 Cursor 使用其扩展页的“从 VSIX 安装”。本项目不上传到扩展市场，不要求登录。

@@ -597,7 +597,7 @@
     else if (view === "preflight") renderPreflight(main, s);
     else renderRecovery(main, s);
     const footer = el("footer", "footer"); const left = el("span"); left.append(icon("shield", 12), document.createTextNode("历史开发使用新分支 · 工作现场保留可恢复备份"));
-    footer.append(left, el("span", "", "Git Workspace Studio  /  " + (data && data.version ? data.version : "0.5.0"))); main.append(footer); shell.append(main); app.replaceChildren(shell);
+    footer.append(left, el("span", "", "Git Workspace Studio  /  " + (data && data.version ? data.version : "0.5.1"))); main.append(footer); shell.append(main); app.replaceChildren(shell);
     const currentList = document.getElementById("commit-list"); if (currentList) currentList.scrollTop = scroll;
     if (focusedId) { const replacement = document.getElementById(focusedId); if (replacement) { replacement.focus({ preventScroll: true }); if (selection && selection[0] !== null) replacement.setSelectionRange(selection[0], selection[1]); } }
   }

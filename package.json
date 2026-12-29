@@ -2,7 +2,7 @@
   "name": "git-workspace-studio",
   "displayName": "Git Workspace Studio",
   "description": "可视化 Git 与团队提交、Gerrit patch set 差异，从历史节点继续开发，重新编辑提交并保存恢复现场。",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "publisher": "local-workbench",
   "repository": {
     "type": "git",

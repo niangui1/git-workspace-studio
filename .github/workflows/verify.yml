@@ -23,7 +23,8 @@ jobs:
         include:
           - { os: ubuntu-latest, node: '20' }
           - { os: windows-latest, node: '24' }
-          - { os: macos-latest, node: '24' }
+          # Explicit Intel image avoids the arm64 capacity queue of macos-latest.
+          - { os: macos-15-intel, node: '24' }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
