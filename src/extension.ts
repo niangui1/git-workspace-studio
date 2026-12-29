@@ -10,7 +10,9 @@ import type { DiffRequest, DiffScope, ReviewMode } from "./types";
 
 interface BuiltinRepository { rootUri: vscode.Uri; state: { onDidChange: vscode.Event<void> } }
 interface BuiltinGit { repositories: BuiltinRepository[]; onDidOpenRepository: vscode.Event<BuiltinRepository>; onDidCloseRepository: vscode.Event<BuiltinRepository> }
-interface Message { requestId: number; command: string; [key: string]: unknown }
+interface Message { requestId: number; clientId: string; command: string; [key: string]: unknown }
+interface Operation { requestId: number; clientId: string; command: string; startedAt: string }
+interface Response { type: "response"; requestId: number; clientId: string; value?: unknown; error?: string }
 
 function text(value: unknown, name: string, max = 500): string {
   if (typeof value !== "string" || value.length > max || value.includes("\0")) throw new GitError("无效的请求字段：" + name);
@@ -34,8 +36,9 @@ class Launcher implements vscode.TreeDataProvider<vscode.TreeItem> {
   }
 }
 
-class Studio implements vscode.Disposable {
+export class Studio implements vscode.Disposable {
   private panel?: vscode.WebviewPanel;
+  private clientId?: string;
   private repositories = new Map<string, GitRepository>();
   private selected?: string;
   private historyRef = "all";
@@ -44,6 +47,8 @@ class Studio implements vscode.Disposable {
   private api?: BuiltinGit;
   private refreshing?: ReturnType<typeof setTimeout>;
   private busy = false;
+  private operation?: Operation;
+  private lastOperation?: Response;
   private stateRevision = 0;
   private virtualRevision = 0;
   private readonly directoryRoots = new Map<string, string>();
@@ -100,7 +105,7 @@ class Studio implements vscode.Disposable {
     if (this.refreshing) clearTimeout(this.refreshing);
     this.refreshing = setTimeout(() => {
       if (this.busy || !this.panel?.visible) return;
-      void this.state().then(value => this.panel?.webview.postMessage({ type: "state", value })).catch(error => this.log.appendLine(this.errorText(error)));
+      void this.refresh();
     }, 650);
   }
 
@@ -150,34 +155,55 @@ class Studio implements vscode.Disposable {
   async open(): Promise<void> {
     if (!vscode.workspace.isTrusted) { void vscode.window.showWarningMessage("请先信任当前工作区，再使用 Git Workspace Studio。"); return; }
     if (this.panel) { this.panel.reveal(); await this.refresh(); return; }
-    this.panel = vscode.window.createWebviewPanel("gitWorkspaceStudio", "Git Workspace Studio", vscode.ViewColumn.One, {
+    const panel = vscode.window.createWebviewPanel("gitWorkspaceStudio", "Git Workspace Studio", vscode.ViewColumn.One, {
       enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, "media")],
     });
-    this.panel.iconPath = vscode.Uri.joinPath(this.context.extensionUri, "media", "activity.svg");
-    this.panel.webview.html = this.html(this.panel.webview);
-    const messages = this.panel.webview.onDidReceiveMessage(message => { void this.receive(message); });
-    this.panel.onDidDispose(() => { messages.dispose(); this.panel = undefined; });
-    this.panel.onDidChangeViewState(event => { if (event.webviewPanel.visible) this.scheduleRefresh(); });
+    this.panel = panel; this.clientId = undefined;
+    panel.iconPath = vscode.Uri.joinPath(this.context.extensionUri, "media", "activity.svg");
+    panel.webview.html = this.html(panel.webview);
+    const messages = panel.webview.onDidReceiveMessage(message => { void this.receive(message, panel); });
+    panel.onDidDispose(() => { messages.dispose(); if (this.panel === panel) { this.panel = undefined; this.clientId = undefined; } });
+    panel.onDidChangeViewState(event => { if (event.webviewPanel.visible) this.scheduleRefresh(); });
   }
 
   async refresh(): Promise<void> {
-    if (!this.panel) return;
+    const panel = this.panel, clientId = this.clientId;
+    if (!panel || !clientId) return;
     if (this.busy) { this.scheduleRefresh(); return; }
-    try { await this.panel.webview.postMessage({ type: "state", value: await this.state() }); }
-    catch (error) { await this.panel.webview.postMessage({ type: "error", message: this.errorText(error) }); }
+    try { await this.post(panel, clientId, { type: "state", value: await this.state() }); }
+    catch (error) { await this.post(panel, clientId, { type: "error", message: this.errorText(error) }); }
   }
 
-  private async receive(raw: unknown): Promise<void> {
+  private async receive(raw: unknown, panel: vscode.WebviewPanel): Promise<void> {
+    if (this.panel !== panel) return;
     if (!raw || typeof raw !== "object") return;
     const message = raw as Message;
-    if (!Number.isSafeInteger(message.requestId) || typeof message.command !== "string") return;
-    if (!vscode.workspace.isTrusted) return;
-    if (typeof message.repository === "string" && message.repository !== this.selected) { await this.reply(message.requestId, undefined, "仓库已切换，请在当前仓库重试。"); return; }
+    if (!Number.isSafeInteger(message.requestId) || message.requestId < 1 || typeof message.command !== "string" || typeof message.clientId !== "string" || !/^[a-zA-Z0-9-]{8,128}$/.test(message.clientId)) return;
+    if (message.command === "bootstrap") this.clientId = message.clientId;
+    if (message.clientId !== this.clientId) return;
+    if (!vscode.workspace.isTrusted) { await this.reply(panel, message, undefined, "当前工作区尚未受信任，请信任后重新打开提交工作室。"); return; }
+    if (message.command === "bootstrap" || message.command === "sync") {
+      try {
+        let state, warning: string | undefined;
+        if (!this.busy) {
+          try { state = await this.state(); }
+          catch (error) { warning = "操作结果已找回，但本地状态刷新失败：" + this.errorText(error) + "。请刷新并核对实际状态，无需重复操作。"; }
+        }
+        const receipt = this.lastOperation?.clientId === message.clientId && this.lastOperation.requestId === message.waitingFor ? this.lastOperation : undefined;
+        if (warning && !receipt && !this.operation) throw new GitError("本地状态读取失败，请使用本地刷新重试。");
+        await this.reply(panel, message, { state, operation: this.operation ?? null, receipt, warning });
+      } catch (error) { await this.reply(panel, message, undefined, this.errorText(error)); }
+      return;
+    }
+    if (this.lastOperation?.clientId === message.clientId && this.lastOperation.requestId === message.requestId) { await this.post(panel, message.clientId, this.lastOperation); return; }
+    if (typeof message.repository === "string" && message.repository !== this.selected) { await this.reply(panel, message, undefined, "仓库已切换，请在当前仓库重试。"); return; }
     const mutations = ["continue", "worktree", "restore", "stage", "unstage", "commit", "rework", "fetchTeam", "fetchReview", "gerritImport", "gerritCompare"];
     const mutation = mutations.includes(message.command);
-    const exclusive = mutation || ["selectRepository", "addRepository", "historyRef", "comparisonRef", "loadMore", "gerritConfigure", "gerritDisconnect"].includes(message.command);
-    if (this.busy && !["detail", "diff", "copyHash", "showLog"].includes(message.command)) { await this.reply(message.requestId, undefined, "另一个操作尚未完成，请稍候。"); return; }
-    if (exclusive) this.busy = true;
+    const exclusive = !["detail", "diff", "copyHash", "showLog"].includes(message.command);
+    if (this.operation?.clientId === message.clientId && this.operation.requestId === message.requestId) return;
+    if (this.busy && exclusive) { await this.reply(panel, message, undefined, "另一个操作尚未完成，请稍候并核对操作状态。"); return; }
+    if (exclusive) { this.busy = true; this.operation = { clientId: message.clientId, requestId: message.requestId, command: message.command, startedAt: new Date().toISOString() }; }
+    let response: Response;
     try {
       let value = await this.dispatch(message);
       if (mutation) {
@@ -187,17 +213,25 @@ class Studio implements vscode.Disposable {
           catch { value = { ...(value && typeof value === "object" ? value : {}), warning: "操作已完成，但界面刷新失败。请使用本地刷新查看实际结果，无需重复操作。" }; }
         }
       }
-      if (exclusive) this.busy = false;
-      await this.reply(message.requestId, value);
+      response = { type: "response", requestId: message.requestId, clientId: message.clientId, value };
     } catch (error) {
       this.log.appendLine(new Date().toISOString() + " " + message.command + ": " + this.errorText(error));
-      if (mutation) { try { await this.panel?.webview.postMessage({ type: "state", value: await this.state() }); } catch { /* The original operation error remains authoritative. */ } }
-      if (exclusive) this.busy = false;
-      await this.reply(message.requestId, undefined, this.errorText(error));
-    } finally { if (exclusive) this.busy = false; }
+      if (mutation) { try { await this.post(panel, message.clientId, { type: "state", value: await this.state() }); } catch { /* The original operation error remains authoritative. */ } }
+      response = { type: "response", requestId: message.requestId, clientId: message.clientId, error: this.errorText(error) };
+    } finally { if (exclusive) { this.busy = false; this.operation = undefined; } }
+    if (exclusive) this.lastOperation = response;
+    await this.post(panel, message.clientId, response);
+    if (exclusive) this.scheduleRefresh();
   }
 
-  private async reply(requestId: number, value?: unknown, error?: string): Promise<void> { await this.panel?.webview.postMessage({ type: "response", requestId, value, error }); }
+  private async post(panel: vscode.WebviewPanel, clientId: string, message: object): Promise<void> {
+    if (this.panel !== panel || this.clientId !== clientId) return;
+    try { await panel.webview.postMessage({ ...message, clientId }); }
+    catch (error) { this.log.appendLine("界面消息：" + this.errorText(error)); }
+  }
+  private async reply(panel: vscode.WebviewPanel, message: Message, value?: unknown, error?: string): Promise<void> {
+    await this.post(panel, message.clientId, { type: "response", requestId: message.requestId, value, error });
+  }
   private errorText(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
   private async dispatch(message: Message): Promise<unknown> {
@@ -247,11 +281,11 @@ class Studio implements vscode.Disposable {
       }
       case "gerritImport": case "gerritCompare": return this.importGerrit(message);
       case "restore": return this.restore(text(message.id, "恢复编号"));
-      case "stage": await this.saveEditors(); await this.repository().stage(names(message.paths)); return { message: "已暂存所选文件" };
+      case "stage": { const repository = this.repository(); await this.saveEditors(repository); await repository.stage(names(message.paths)); return { message: "已暂存所选文件" }; }
       case "unstage": await this.repository().unstage(names(message.paths)); return { message: "已取消暂存，文件修改已保留" };
       case "commit": {
-        await this.saveEditors();
         const repository = this.repository();
+        await this.saveEditors(repository);
         const hash = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "正在提交（会执行仓库现有钩子和签名配置）" }, () => repository.commit(text(message.message, "提交说明", 20_000)));
         let warning: string | null;
         try { warning = await repository.reviewWarning(hash); }
@@ -270,8 +304,7 @@ class Studio implements vscode.Disposable {
     return { scope: scope as DiffScope, path: text(message.path, "文件路径", 4096), hash: message.hash === undefined ? undefined : text(message.hash, "提交编号"), base: message.base === undefined ? undefined : text(message.base, "对比起点") };
   }
 
-  private async saveEditors(): Promise<void> {
-    const repository = this.repository();
+  private async saveEditors(repository = this.repository()): Promise<void> {
     const dirty = vscode.workspace.textDocuments.filter(document => document.isDirty && document.uri.scheme === "file" && this.isInside(repository.root, document.uri.fsPath));
     for (const document of dirty) if (!await document.save()) throw new GitError("文件尚未保存，操作已取消。");
   }
@@ -371,7 +404,7 @@ class Studio implements vscode.Disposable {
       if (choice) await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(directory), true);
       return { message: "已创建工作树 · " + directory };
     }
-    await this.saveEditors();
+    await this.saveEditors(repository);
     const status = await repository.status();
     const action = status.files.length ? "保存现场并创建分支" : "创建并切换分支";
     const transition = "当前工作区将从 " + (status.head?.slice(0, 8) ?? "无提交") + " 切换到所选节点 " + hash.slice(0, 8) + "，代码文件会恢复为该节点的版本，并在新分支 " + branch + " 上继续修改和提交。\n\n";
@@ -390,7 +423,7 @@ class Studio implements vscode.Disposable {
       modal: true, detail: "当前修改会先保存成另一条恢复记录。原现场会按暂存与未暂存状态恢复；备份不会自动删除。",
     }, "保存当前现场并返回");
     if (!choice) return { cancelled: true };
-    await this.saveEditors();
+    await this.saveEditors(repository);
     await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "正在恢复原工作现场" }, () => repository.restore(id, true));
     return { message: "已返回原分支并恢复工作现场" };
   }
@@ -418,7 +451,7 @@ class Studio implements vscode.Disposable {
       validateInput: async value => { try { await repository.branchAvailable(value); return undefined; } catch (error) { return this.errorText(error); } },
     });
     if (!branch) return { cancelled: true };
-    await this.saveEditors();
+    await this.saveEditors(repository);
     const choice = await vscode.window.showWarningMessage("把提交 " + hash.slice(0, 8) + " 重新放入暂存区？", { modal: true,
       detail: "会保存当前现场，在新分支 " + branch + " 上操作，原分支和原提交保留。\n\n基线：" + baseHash.slice(0, 12) + (baseHash === parent ? "（原父提交）" : "（重新应用改动；可能需要解决冲突）") + "\n审核方式：" + (mode.mode === "same-change" ? "继续原审核；保留原 Change-Id，abandon 后需手动 Restore Change。" : "新建审核；移除原标识，提交时运行你们仓库的 commit-msg hook。") + "\n\n可修改代码、重新暂存并提交。本操作只处理本地 Git，不操作 Gerrit 服务。",
     }, "保存现场并重新编辑");
@@ -455,18 +488,20 @@ class Studio implements vscode.Disposable {
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src ' + webview.cspSource + ' data:; style-src ' + webview.cspSource + '; script-src \'nonce-' + nonce + '\'; font-src ' + webview.cspSource + ';">' +
       '<link rel="stylesheet" href="' + resource("main.css") + '"><title>Git Workspace Studio</title></head><body>' +
       '<div id="app"><div class="boot"><span class="spinner"></span>正在连接本地 Git 仓库…</div></div>' +
-      '<script nonce="' + nonce + '" src="' + resource("graph.js") + '"></script><script nonce="' + nonce + '" src="' + resource("main.js") + '"></script></body></html>';
+      '<script nonce="' + nonce + '" src="' + resource("graph.js") + '"></script><script nonce="' + nonce + '" src="' + resource("rpc.js") + '"></script><script nonce="' + nonce + '" src="' + resource("main.js") + '"></script></body></html>';
   }
 
   dispose(): void { if (this.refreshing) clearTimeout(this.refreshing); this.panel?.dispose(); for (const item of this.watches.values()) item.dispose(); for (const item of this.subscriptions) item.dispose(); }
 }
 
-export async function activate(context: vscode.ExtensionContext): Promise<void> {
+export async function activate(context: vscode.ExtensionContext): Promise<Studio | undefined> {
   const studio = new Studio(context);
   context.subscriptions.push(studio, vscode.window.registerTreeDataProvider("gitWorkspaceStudio.launcher", new Launcher()),
     vscode.commands.registerCommand("gitWorkspaceStudio.open", () => studio.open()),
     vscode.commands.registerCommand("gitWorkspaceStudio.refresh", () => studio.refresh()));
   await studio.initialize();
+  // The isolated extension test runner exercises the real message handler without adding production commands.
+  return context.extensionMode === vscode.ExtensionMode.Test ? studio : undefined;
 }
 
 export function deactivate(): void { /* Disposables are owned by the extension context. */ }

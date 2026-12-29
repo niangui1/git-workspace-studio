@@ -1,11 +1,15 @@
 const assert = require("node:assert/strict");
 const vscode = require("vscode");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { runGit } = require("../dist/git.js");
 
 exports.run = async function () {
   console.log("GWS_HOST_STAGE: activating development extension");
   const extension = vscode.extensions.getExtension("local-workbench.git-workspace-studio");
   assert.ok(extension, "Extension should be discovered by VS Code");
-  await extension.activate(); assert.ok(extension.isActive);
+  const studio = await extension.activate(); assert.ok(extension.isActive);
+  assert.ok(studio, "Test mode should expose the production message handler");
   console.log("GWS_HOST_STAGE: opening webview");
   assert.equal(vscode.workspace.isTrusted, true, "Isolated fixture must be trusted");
   const commands = await vscode.commands.getCommands();
@@ -21,5 +25,35 @@ exports.run = async function () {
   console.log("GWS_HOST_STAGE: verifying Git document and refreshing state");
   assert.equal(document.getText(), "host smoke\n");
   await vscode.commands.executeCommand("gitWorkspaceStudio.refresh");
-  console.log("GWS_HOST_SMOKE_OK: activation, commands, webview tab and Git content provider");
+  const connected = Date.now() + 20000;
+  while (!studio.clientId && Date.now() < connected) await new Promise(resolve => setTimeout(resolve, 100));
+  assert.ok(studio.clientId, "Real webview must finish its session handshake");
+  let requestId = 1000000;
+  const request = async (command, args = {}) => {
+    const id = ++requestId;
+    await studio.receive({ command, requestId: id, clientId: studio.clientId, repository, ...args }, studio.panel);
+    const response = studio.lastOperation; assert.equal(response.requestId, id); assert.equal(response.error, undefined); return response.value;
+  };
+  console.log("GWS_HOST_STAGE: saving dirty editors, staging, comparing and committing through host dispatch");
+  const file = vscode.Uri.file(path.join(repository, "smoke.txt")); const working = await vscode.workspace.openTextDocument(file);
+  const edit = new vscode.WorkspaceEdit(); edit.insert(file, new vscode.Position(1, 0), "saved by extension\n");
+  assert.equal(await vscode.workspace.applyEdit(edit), true); assert.equal(working.isDirty, true);
+  await request("stage", { paths: ["smoke.txt"] });
+  assert.equal(working.isDirty, false); assert.equal(await fs.readFile(file.fsPath, "utf8"), "host smoke\nsaved by extension\n");
+  const index = await runGit(repository, ["show", ":smoke.txt"]); assert.equal(index, "host smoke\nsaved by extension\n");
+  await request("nativeDiff", { scope: "staged", path: "smoke.txt" });
+  const indexDocuments = () => vscode.workspace.textDocuments.filter(item => item.uri.scheme === "gws-content" && new URLSearchParams(item.uri.query).get("ref") === "INDEX");
+  assert.ok(indexDocuments().some(item => item.getText() === index));
+  const result = await request("commit", { message: "test: host dispatch commit" });
+  assert.match(result.hash, /^[a-f0-9]{40,64}$/);
+  assert.equal((await runGit(repository, ["rev-parse", "HEAD"])).trim(), result.hash);
+  assert.equal(await runGit(repository, ["status", "--porcelain"]), "");
+  const second = new vscode.WorkspaceEdit(); second.insert(file, new vscode.Position(2, 0), "second staged version\n");
+  assert.equal(await vscode.workspace.applyEdit(second), true); await request("stage", { paths: ["smoke.txt"] });
+  await request("nativeDiff", { scope: "staged", path: "smoke.txt" });
+  assert.ok(indexDocuments().some(item => item.getText() === "host smoke\nsaved by extension\nsecond staged version\n"));
+  await request("unstage", { paths: ["smoke.txt"] });
+  assert.equal(await runGit(repository, ["diff", "--cached", "--name-only"]), "");
+  assert.match(await runGit(repository, ["diff", "--", "smoke.txt"]), /second staged version/);
+  console.log("GWS_HOST_SMOKE_OK: activation, real webview session, Git documents, dirty editor save, stage, commit, unstage and refreshed native INDEX diff");
 };

@@ -2,10 +2,13 @@
   "use strict";
   const vscode = acquireVsCodeApi();
   const app = document.getElementById("app");
-  const pending = new Map();
-  let nextRequest = 0, selectionVersion = 0, diffVersion = 0;
+  let selectionVersion = 0, diffVersion = 0;
   let data = null, view = "history", selectedHash = null, detail = null, diff = null, diffSpec = null;
-  let busy = false, busyText = "", error = "", search = "", authorFilter = "", relationFilter = "all", loadingDetail = false;
+  let busy = true, busyText = "连接本地仓库", error = "", search = "", authorFilter = "", relationFilter = "all", loadingDetail = false;
+  let recovery = null, synchronizing = false, recoveryTimer = null, closed = false, pendingCommit = null;
+  const rpc = new GwsRpc.Client({ send: function (message) { vscode.postMessage(message); }, onSlow: function (message) {
+    recovery = message; busyText = "等待操作结果"; render(); void synchronize();
+  } });
   let appliedRevision = 0, comparison = null, anchorHash = null, gerritPage = null, gerritQuery = "status:open", loadedGerritQuery = "";
   const reviewSelections = new Map();
   let preflight = null, preflightTarget = "";
@@ -55,8 +58,34 @@
   function iconButton(label, name, handler, disabled) { const b = button("", name, handler, "icon-button", disabled); b.title = label; b.setAttribute("aria-label", label); return b; }
   function empty(title, subtitle, name, compact) { const box = el("div", "empty" + (compact ? " compact" : "")); box.append(icon(name || "graph", compact ? 23 : 32)); if (title) box.append(el("strong", "", title)); box.append(el("div", "", subtitle)); return box; }
   function request(command, args) {
-    const requestId = ++nextRequest;
-    return new Promise(function (resolve, reject) { pending.set(requestId, { resolve: resolve, reject: reject }); vscode.postMessage(Object.assign({ requestId: requestId, command: command, repository: snapshot() ? snapshot().root : undefined }, args || {})); });
+    return rpc.request(command, Object.assign({ repository: snapshot() ? snapshot().root : undefined }, args || {}));
+  }
+  async function synchronize(bootstrap) {
+    if (synchronizing || closed) return;
+    if (recoveryTimer) { clearTimeout(recoveryTimer); recoveryTimer = null; }
+    synchronizing = true; render();
+    try {
+      const value = await request(bootstrap ? "bootstrap" : "sync", { waitingFor: recovery && !recovery.external ? recovery.requestId : undefined });
+      const waiting = recovery; recovery = null;
+      if (value.state) applyState(value.state);
+      if (value.receipt) rpc.accept(value.receipt);
+      else if (waiting && !waiting.external && !value.operation) rpc.reject(waiting.requestId, new Error("已重新读取实际状态，但未找到上次操作的结果。请核对历史、暂存区和恢复记录后再继续；操作未自动重试。"));
+      if (value.warning) error = value.warning;
+      if (value.operation) {
+        recovery = waiting || { external: true }; busy = true; busyText = "等待当前操作结束";
+      } else if (!waiting || waiting.external) {
+        busy = false; if (waiting) toast("前一次操作已结束，已重新读取工作区，请核对结果。");
+      }
+    } catch (failure) { error = failure.message; if (!recovery) busy = false; }
+    finally {
+      synchronizing = false; render();
+      if (recovery && !closed) recoveryTimer = setTimeout(function () { void synchronize(); }, 2000);
+    }
+  }
+  function completeCommit(submitted) {
+    if (!submitted) return;
+    if (draftKey === submitted.key) { if (draft === submitted.message) { draft = ""; submitted.cleared = true; } persistDraft(); }
+    else if (savedDrafts[submitted.key] === submitted.message) { savedDrafts[submitted.key] = ""; vscode.setState({ drafts: savedDrafts }); }
   }
   function toast(message) {
     if (!message) return;
@@ -66,11 +95,14 @@
   async function action(command, args, label) {
     if (busy) return;
     const sourceRoot = snapshot() && snapshot().root;
+    if (command === "commit") pendingCommit = { key: draftKey, message: args.message };
+    const submitted = pendingCommit;
     busy = true; busyText = label || "正在操作"; error = ""; render();
     try {
       const value = await request(command, args);
       if (!["selectRepository", "addRepository"].includes(command) && sourceRoot !== (snapshot() && snapshot().root)) return;
       if (value && value.gerritRoot && (!snapshot() || value.gerritRoot !== snapshot().root)) return;
+      if (command === "commit" && value && value.hash) completeCommit(submitted);
       if (value && value.selectedHash) { search = ""; authorFilter = ""; relationFilter = "all"; selectedHash = value.selectedHash; detail = null; }
       if (value && value.state) applyState(value.state);
       if (value && Object.prototype.hasOwnProperty.call(value, "snapshot")) applyState(value);
@@ -82,12 +114,15 @@
         loadedGerritQuery = query;
       }
       if (value && value.message) toast(value.message);
-      if (command === "commit" && value && value.hash) { draft = ""; persistDraft(); }
       if (value && value.nextView) navigate(value.nextView);
       if (value && value.warning) error = value.warning;
       return value;
     } catch (failure) { error = failure.message; }
-    finally { busy = false; render(); }
+    finally {
+      if (command === "commit") pendingCommit = null;
+      if (recovery && !recovery.external) { recovery = null; if (recoveryTimer) clearTimeout(recoveryTimer); recoveryTimer = null; }
+      busy = Boolean(recovery); render();
+    }
   }
   function snapshot() { return data && data.snapshot; }
   function applyState(value) {
@@ -99,8 +134,10 @@
     const current = snapshot();
     const nextDraftKey = current ? current.root + "\0" + (current.status.branch || current.status.head || "unborn") + "\0" + (current.activeRework ? current.activeRework.id : "") : "";
     if (draftKey !== nextDraftKey) {
+      const carry = pendingCommit && !pendingCommit.cleared && pendingCommit.key === draftKey && draft !== pendingCommit.message && previous && current && previous.root === current.root && previous.status.branch === current.status.branch && previous.status.head !== current.status.head && !current.activeRework ? draft : undefined;
       persistDraft(); draftKey = nextDraftKey;
-      draft = Object.prototype.hasOwnProperty.call(savedDrafts, draftKey) ? savedDrafts[draftKey] : current && current.activeRework ? current.activeRework.message : "";
+      draft = carry !== undefined ? carry : Object.prototype.hasOwnProperty.call(savedDrafts, draftKey) ? savedDrafts[draftKey] : current && current.activeRework ? current.activeRework.message : "";
+      if (carry !== undefined) persistDraft();
     }
     if (!current || current.root !== oldRoot) {
       selectionVersion++; diffVersion++; selectedHash = null; detail = null; diff = null; diffSpec = null; search = ""; authorFilter = ""; relationFilter = "all"; scroll = 0; loadingDetail = false; comparison = null; anchorHash = null; gerritPage = null; gerritQuery = "status:open"; loadedGerritQuery = ""; reviewSelections.clear();
@@ -170,7 +207,7 @@
     crumb.append(select, el("span", "", "/"), el("span", "", "版本工作台")); bar.append(crumb);
     const actions = el("div", "top-actions");
     if (busy) { const indicator = el("span", "busy-label"); indicator.append(el("i", "spinner"), document.createTextNode(busyText)); actions.append(indicator); }
-    actions.append(button("打开仓库", "plus", function () { void action("addRepository", {}, "打开仓库"); }, "button subtle", busy), button("本地刷新", "refresh", function () { void action("refresh", {}, "读取本地历史"); }, "button", busy));
+    actions.append(button("打开仓库", "plus", function () { void action("addRepository", {}, "打开仓库"); }, "button subtle", busy), button(recovery ? "核对操作状态" : "本地刷新", "refresh", function () { if (recovery || !data) void synchronize(); else void action("refresh", {}, "读取本地历史"); }, "button", recovery ? synchronizing : busy));
     if (s) actions.append(button("获取团队更新", "download", function () { void action("fetchTeam", {}, "获取团队更新"); }, "button", busy), button("导入 Gerrit 审核", "team", function () { void action("fetchReview", {}, "导入审核提交"); }, "button", busy));
     bar.append(actions); return bar;
   }
@@ -462,6 +499,7 @@
     const previousList = document.getElementById("commit-list"); if (previousList) scroll = previousList.scrollTop;
     const s = snapshot(); const shell = el("div", "shell"); shell.setAttribute("aria-busy", String(busy)); shell.append(sidebar(s));
     const main = el("main", "main"); main.append(topbar(s), title(s));
+    if (recovery) { const notice = el("div", "banner note"); notice.setAttribute("role", "status"); notice.append(el("span", "", "正在核对上一次操作的结果。若编辑器有确认框或 Git 钩子仍在运行，请先完成它。其他操作会在核对结束后恢复。")); main.append(notice); }
     if (error) { const banner = el("div", "banner"); banner.setAttribute("role", "alert"); banner.append(el("span", "", error), iconButton("关闭提示", "close", function () { error = ""; render(); })); main.append(banner); }
     if (!data) main.append(empty("连接本地仓库", "正在读取 Git 状态与提交历史…", "folder"));
     else if (!s) { const box = empty("打开你的第一个 Git 仓库", "在编辑器打开仓库文件夹，或选择本地目录。", "folder"); box.append(button("选择仓库目录", "plus", function () { void action("addRepository", {}, "打开仓库"); }, "button primary", busy)); main.append(box); }
@@ -472,7 +510,7 @@
     else if (view === "preflight") renderPreflight(main, s);
     else renderRecovery(main, s);
     const footer = el("footer", "footer"); const left = el("span"); left.append(icon("shield", 12), document.createTextNode("历史开发使用新分支 · 工作现场保留可恢复备份"));
-    footer.append(left, el("span", "", "Git Workspace Studio  /  " + (data && data.version ? data.version : "0.4.0"))); main.append(footer); shell.append(main); app.replaceChildren(shell);
+    footer.append(left, el("span", "", "Git Workspace Studio  /  " + (data && data.version ? data.version : "0.4.1"))); main.append(footer); shell.append(main); app.replaceChildren(shell);
     const currentList = document.getElementById("commit-list"); if (currentList) currentList.scrollTop = scroll;
     if (focusedId) { const replacement = document.getElementById(focusedId); if (replacement) { replacement.focus({ preventScroll: true }); if (selection && selection[0] !== null) replacement.setSelectionRange(selection[0], selection[1]); } }
   }
@@ -480,12 +518,12 @@
   window.addEventListener("message", function (event) {
     const message = event.data;
     if (!message || typeof message !== "object") return;
-    if (message.type === "response") {
-      const handler = pending.get(message.requestId); if (!handler) return; pending.delete(message.requestId);
-      if (message.error) handler.reject(new Error(message.error)); else handler.resolve(message.value);
-    } else if (message.type === "state") applyState(message.value);
+    if (message.clientId !== rpc.clientId) return;
+    if (message.type === "response") rpc.accept(message);
+    else if (message.type === "state") applyState(message.value);
     else if (message.type === "error") { error = message.message; render(); }
   });
+  window.addEventListener("pagehide", function () { closed = true; if (recoveryTimer) clearTimeout(recoveryTimer); rpc.dispose(); });
   render();
-  request("bootstrap").then(applyState).catch(function (failure) { error = failure.message; render(); });
+  void synchronize(true);
 })();

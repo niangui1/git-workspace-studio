@@ -23,7 +23,7 @@ const specs = [
 const commits = specs.map(([n, parents, subject, ref]) => ({ hash: hash(n), parents: parents.map(hash), subject, refs: ref ? [ref] : [], author: n % 3 === 0 ? "Workspace Team" : "You", date: "2026-12-" + String(22 + Math.floor(n / 3)).padStart(2, "0") + "T10:" + String(n * 3 % 60).padStart(2, "0") + ":00+08:00" }));
 const files = [{ path: "src/workspace/recovery.ts", status: "M", additions: 12, deletions: 3 }, { path: "src/components/history-panel.ts", status: "M", additions: 28, deletions: 7 }, { path: "test/recovery.test.ts", status: "A", additions: 54, deletions: 0 }];
 const patch = "diff --git a/src/workspace/recovery.ts b/src/workspace/recovery.ts\nindex 61df821..a7b1c2e 100644\n--- a/src/workspace/recovery.ts\n+++ b/src/workspace/recovery.ts\n@@ -18,8 +18,14 @@ export async function restoreWorkspace(id: string) {\n   const checkpoint = await findCheckpoint(id);\n   const current = await repository.status();\n \n-  await repository.switch(checkpoint.branch);\n+  // 返回之前，先保留当前工作现场\n+  await saveCheckpoint(current);\n+  await repository.switch(checkpoint.originalBranch);\n \n-  return { restored: true };\n+  if (checkpoint.stashHash) {\n+    await repository.applyStash(checkpoint.stashHash, {\n+      restoreIndex: true,\n+    });\n+  }\n+  return { restored: true, backupRetained: true };\n }";
-const state = { version: "0.4.0", revision: 1, gerrit: null, repositories: [{ root: "D:\\projects\\demo-repository", name: "demo-repository" }], maxLimit: 3000, snapshot: {
+const state = { version: "0.4.1", revision: 1, gerrit: null, repositories: [{ root: "D:\\projects\\demo-repository", name: "demo-repository" }], maxLimit: 3000, snapshot: {
   root: "D:\\projects\\demo-repository", name: "demo-repository", commits, limit: 150, historyRef: "all", hasMore: false, activeRework: null,
   refs: [{ name: "main", fullName: "refs/heads/main", hash: hash(12), kind: "branch" }, { name: "work/history-panel", fullName: "refs/heads/work/history-panel", hash: hash(15), kind: "branch" }, { name: "feat/commit-graph", fullName: "refs/heads/feat/commit-graph", hash: hash(13), kind: "branch" }, { name: "v0.1.0", fullName: "refs/tags/v0.1.0", hash: hash(7), kind: "tag" }],
   comparisonRef: "", team: { remotes: ["origin"], upstream: "refs/remotes/origin/main", lastFetch: null, comparison: { ref: "refs/remotes/origin/main", ahead: 3, behind: 0, localOnly: [hash(15), hash(14), hash(13)], otherOnly: [], limited: false } },
@@ -35,7 +35,7 @@ const state = { version: "0.4.0", revision: 1, gerrit: null, repositories: [{ ro
   checkpoints: [{ id: "1798512000000-a1b2c3d4", createdAt: "2026-12-29T09:40:00+08:00", root: "D:\\projects\\demo-repository", kind: "continue", originalHead: hash(12), originalBranch: "main", targetHash: hash(12), newBranch: "work/history-panel", stashHash: "e3a7a1fc42b8498412f7d32fbb859bb74d37b3d1", state: "switched" }],
 } };
 function shim(initial, commitFiles, examplePatch) {
-  let state = structuredClone(initial), saved = {};
+  let state = structuredClone(initial), saved = structuredClone(window.__gwsPreviewSaved || {}), lastOperation = null, operation = null;
   window.__gwsPreviewRequests = [];
   const allCommits = state.snapshot.commits;
   const remoteRef = { name: "origin/main", fullName: "refs/remotes/origin/main", hash: initial.snapshot.refs[0].hash, kind: "remote" };
@@ -69,12 +69,15 @@ function shim(initial, commitFiles, examplePatch) {
     const scope = s.historyRef === "HEAD" ? s.status.head : (s.refs.find(function (r) { return r.fullName === s.historyRef; }) || {}).hash;
     const included = ancestors(scope); s.commits = s.historyRef === "all" ? allCommits.slice() : allCommits.filter(function (c) { return included.has(c.hash); });
   }
-  window.acquireVsCodeApi = function () { return { getState: function () { return saved; }, setState: function (value) { saved = value; }, postMessage: function (message) {
+  window.acquireVsCodeApi = function () { return { getState: function () { return saved; }, setState: function (value) { saved = value; window.__gwsPreviewSaved = value; }, postMessage: function (message) {
     window.__gwsPreviewRequests.push(structuredClone(message));
+    const passive = ["bootstrap", "sync", "detail", "diff", "copyHash", "showLog"].includes(message.command);
+    if (!passive) operation = { requestId: message.requestId, clientId: message.clientId, command: message.command };
     setTimeout(function () {
       const s = state.snapshot; let value = null;
       switch (message.command) {
-        case "bootstrap": case "refresh": case "selectRepository": case "addRepository": case "loadMore": value = state; break;
+        case "bootstrap": case "sync": value = { state: operation ? undefined : state, operation, receipt: lastOperation && lastOperation.clientId === message.clientId && lastOperation.requestId === message.waitingFor ? lastOperation : undefined }; break;
+        case "refresh": case "selectRepository": case "addRepository": case "loadMore": value = state; break;
         case "historyRef": s.historyRef = message.ref; value = state; break;
         case "comparisonRef": s.comparisonRef = message.ref; value = state; break;
         case "fetchTeam": {
@@ -123,12 +126,16 @@ function shim(initial, commitFiles, examplePatch) {
         case "worktree": value = { message: "扩展内会选择父目录并创建真实 Git worktree；此处为界面预览。" }; break;
         case "nativeDiff": value = { message: "在编辑器安装扩展后，可打开原生左右对比。" }; break;
       }
-      state.revision++; updateSnapshot(); window.postMessage({ type: "response", requestId: message.requestId, value: structuredClone(value) }, "*");
-      if (["stage", "unstage", "commit", "restore"].includes(message.command)) window.postMessage({ type: "state", value: structuredClone(state) }, "*");
-    }, 80);
+      state.revision++; updateSnapshot();
+      if (["stage", "unstage", "commit", "restore"].includes(message.command)) value.state = state;
+      const response = { type: "response", requestId: message.requestId, clientId: message.clientId, value: structuredClone(value) };
+      if (!passive) { lastOperation = response; operation = null; }
+      if (window.__gwsPreviewStateBeforeReply && message.command === "commit") window.postMessage({ type: "state", clientId: message.clientId, value: structuredClone(state) }, "*");
+      if (!(window.__gwsPreviewDropResponses || []).includes(message.command)) window.postMessage(response, "*");
+    }, (window.__gwsPreviewDelays || {})[message.command] || 80);
   } }; };
 }
 const script = "(" + shim.toString() + ")(" + JSON.stringify(state) + "," + JSON.stringify(files) + "," + JSON.stringify(patch) + ");";
-const html = '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Git Workspace Studio</title><style>' + fs.readFileSync(path.join(root, "media/main.css"), "utf8") + '\n.preview-note{padding:7px 15px;text-align:center;background:#21362e;color:#a2d9bf;font:11px "Segoe UI",sans-serif;letter-spacing:.4px}.shell{min-height:calc(100vh - 29px)}.sidebar{height:calc(100vh - 29px)}</style></head><body><div class="preview-note">交互预览 · 示例仓库 · 不会访问或修改你的本地 Git</div><div id="app"></div><script>' + script + '</script><script>' + fs.readFileSync(path.join(root, "media/graph.js"), "utf8") + '</script><script>' + fs.readFileSync(path.join(root, "media/main.js"), "utf8") + '</script></body></html>';
+const html = '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Git Workspace Studio</title><style>' + fs.readFileSync(path.join(root, "media/main.css"), "utf8") + '\n.preview-note{padding:7px 15px;text-align:center;background:#21362e;color:#a2d9bf;font:11px "Segoe UI",sans-serif;letter-spacing:.4px}.shell{min-height:calc(100vh - 29px)}.sidebar{height:calc(100vh - 29px)}</style></head><body><div class="preview-note">交互预览 · 示例仓库 · 不会访问或修改你的本地 Git</div><div id="app"></div><script>' + script + '</script><script>' + fs.readFileSync(path.join(root, "media/graph.js"), "utf8") + '</script><script>' + fs.readFileSync(path.join(root, "media/rpc.js"), "utf8") + '</script><script>' + fs.readFileSync(path.join(root, "media/main.js"), "utf8") + '</script></body></html>';
 const output = path.join(root, "test-results"); fs.mkdirSync(output, { recursive: true }); fs.writeFileSync(path.join(output, "preview.html"), html);
 console.log(path.join(output, "preview.html"));

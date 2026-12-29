@@ -157,3 +157,75 @@ test("Gerrit panel keeps pagination queries separate, compares selected versions
   await page.getByRole("button", { name: "配置 Gerrit 连接", exact: true }).waitFor();
   assert.deepEqual(errors, []); await page.close();
 });
+
+test("commit preserves text typed while submitting across ordinary and rework draft contexts", async () => {
+  if (!browser) browser = await launch();
+  for (const scenario of ["ordinary", "rework", "state-before-reply"]) {
+    const page = await browser.newPage(); const errors = []; page.on("pageerror", error => errors.push(error.message));
+    await page.addInitScript(before => { window.__gwsPreviewDelays = { commit: 800 }; window.__gwsPreviewStateBeforeReply = before; }, scenario === "state-before-reply");
+    await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href);
+    await page.getByLabel("文件差异", { exact: true }).waitFor();
+    await page.getByRole("button", { name: scenario === "ordinary" ? "工作区更改" : "重新编辑此提交", exact: true }).click();
+    const area = page.getByLabel("提交说明", { exact: true });
+    await area.fill("test: submitted message"); await page.getByRole("button", { name: "提交更改", exact: true }).click();
+    await area.fill("下一次提交的草稿 \n继续编辑");
+    await page.waitForFunction(() => document.querySelector(".shell")?.getAttribute("aria-busy") === "false");
+    assert.equal(await area.inputValue(), "下一次提交的草稿 \n继续编辑", scenario);
+    const drafts = await page.evaluate(() => window.__gwsPreviewSaved.drafts);
+    assert.ok(Object.values(drafts).includes("下一次提交的草稿 \n继续编辑")); assert.deepEqual(errors, []); await page.close();
+  }
+});
+
+test("successful rework commit clears only its submitted draft and preserves another saved context", async () => {
+  if (!browser) browser = await launch();
+  const page = await browser.newPage();
+  await page.addInitScript(() => { window.__gwsPreviewSaved = { drafts: { ["D:\\projects\\demo-repository\0review/retry\0"]: "已有的分支草稿" } }; });
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href);
+  await page.getByLabel("文件差异", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "重新编辑此提交", exact: true }).click();
+  const area = page.getByLabel("提交说明", { exact: true }); await area.fill("test: rework submission");
+  await page.getByRole("button", { name: "提交更改", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector(".shell")?.getAttribute("aria-busy") === "false");
+  assert.equal(await area.inputValue(), "已有的分支草稿");
+  const drafts = await page.evaluate(() => window.__gwsPreviewSaved.drafts);
+  assert.equal(drafts["D:\\projects\\demo-repository\0review/retry\0preview-rework"], ""); await page.close();
+});
+
+test("lost replies and slow operations reconcile their original result without repeating the mutation", async () => {
+  if (!browser) browser = await launch();
+  for (const lost of [true, false]) {
+    const page = await browser.newPage(); const errors = []; page.on("pageerror", error => errors.push(error.message));
+    await page.clock.install();
+    await page.addInitScript(drop => { window.__gwsPreviewDropResponses = drop ? ["commit"] : []; window.__gwsPreviewDelays = { commit: drop ? 80 : 60000 }; }, lost);
+    await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href);
+    await page.getByLabel("文件差异", { exact: true }).waitFor(); await page.getByRole("button", { name: "工作区更改", exact: true }).click();
+    const area = page.getByLabel("提交说明", { exact: true }); await area.fill("test: exactly once");
+    await page.getByRole("button", { name: "提交更改", exact: true }).click();
+    await page.evaluate(() => { const request = window.__gwsPreviewRequests.find(item => item.command === "commit"); window.postMessage({ type: "response", clientId: "stale-client-123", requestId: request.requestId, value: { hash: "wrong-session" } }, "*"); });
+    assert.equal(await page.locator(".shell").getAttribute("aria-busy"), "true");
+    await page.clock.runFor(150); await page.clock.fastForward(31000); await page.clock.runFor(250);
+    if (!lost) {
+      await page.getByRole("button", { name: "核对操作状态", exact: true }).waitFor();
+      assert.equal(await page.getByRole("button", { name: "全部暂存", exact: true }).isDisabled(), true);
+      await area.fill("慢提交期间的新草稿"); await page.clock.fastForward(31000); await page.clock.runFor(250);
+    }
+    await page.waitForFunction(() => document.querySelector(".shell")?.getAttribute("aria-busy") === "false");
+    assert.equal(await area.inputValue(), lost ? "" : "慢提交期间的新草稿");
+    assert.equal(await page.evaluate(() => window.__gwsPreviewRequests.filter(item => item.command === "commit").length), 1);
+    assert.equal(await page.getByRole("button", { name: "本地刷新", exact: true }).isEnabled(), true);
+    assert.deepEqual(errors, []); await page.close();
+  }
+});
+
+test("a timed out detail read leaves a visible retry path", async () => {
+  if (!browser) browser = await launch();
+  const page = await browser.newPage(); await page.clock.install();
+  await page.addInitScript(() => { window.__gwsPreviewDropResponses = ["detail"]; });
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href);
+  await page.waitForFunction(() => window.__gwsPreviewRequests.some(item => item.command === "detail"));
+  await page.clock.fastForward(31000); await page.clock.runFor(100);
+  await page.getByRole("alert").filter({ hasText: "读取请求长时间未返回" }).waitFor();
+  await page.evaluate(() => { window.__gwsPreviewDropResponses = []; });
+  await page.getByRole("button", { name: "本地刷新", exact: true }).click(); await page.clock.runFor(300);
+  await page.getByLabel("文件差异", { exact: true }).waitFor(); await page.close();
+});
