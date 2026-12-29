@@ -1,0 +1,52 @@
+name: 团队候选版反馈
+description: 记录候选 VSIX 在真实团队环境中的试用结果
+labels: [preview-feedback]
+body:
+  - type: markdown
+    attributes:
+      value: 对照 docs/PREVIEW.md 执行测试。此表不收集密码、token、真实项目地址或私有代码。
+  - type: input
+    id: build
+    attributes:
+      label: 版本、源提交与 CI 地址
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境与诊断摘要
+      description: 操作系统、编辑器/版本、本地或 SSH/WSL，以及经过检查的诊断摘要。
+    validations:
+      required: true
+  - type: dropdown
+    id: workflow
+    attributes:
+      label: 测试场景
+      options:
+        - 入门与诊断
+        - 提交图与文件差异
+        - 关闭重开、草稿与查看进度
+        - 团队获取与 Gerrit 认证
+        - Abandon 后重做与基线调整
+        - 工作现场恢复
+        - 主题、字号与键盘
+        - 其他
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: 结果
+      options:
+        - 通过
+        - 存在问题
+        - 环境不支持，尚未执行
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: 操作与实际结果
+      description: 记录期望/实际、复现步骤和影响范围；通过时可记录核对依据。
+    validations:
+      required: true

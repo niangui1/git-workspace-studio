@@ -2,7 +2,7 @@
   "name": "git-workspace-studio",
   "displayName": "Git Workspace Studio",
   "description": "可视化 Git 与团队提交、Gerrit patch set 差异，从历史节点继续开发，重新编辑提交并保存恢复现场。",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "publisher": "local-workbench",
   "repository": {
     "type": "git",
@@ -13,6 +13,11 @@
     "url": "https://github.com/niangui1/git-workspace-studio/issues"
   },
   "license": "MIT",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#111a24",
+    "theme": "dark"
+  },
   "engines": {
     "vscode": "^1.95.0"
   },
@@ -51,6 +56,16 @@
   "contributes": {
     "commands": [
       {
+        "command": "gitWorkspaceStudio.guide",
+        "title": "首次使用引导",
+        "category": "Git Workspace Studio"
+      },
+      {
+        "command": "gitWorkspaceStudio.diagnostics",
+        "title": "环境诊断与反馈",
+        "category": "Git Workspace Studio"
+      },
+      {
         "command": "gitWorkspaceStudio.open",
         "title": "打开提交工作室",
         "category": "Git Workspace Studio",
@@ -67,6 +82,56 @@
         "title": "查看文件历史",
         "category": "Git Workspace Studio",
         "icon": "$(history)"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "gitWorkspaceStudio.start",
+        "title": "开始使用 Git Workspace Studio",
+        "description": "浏览提交差异，从历史节点继续开发，重新编辑 Gerrit 提交并找回工作现场。",
+        "steps": [
+          {
+            "id": "openRepository",
+            "title": "1. 打开仓库与提交工作室",
+            "description": "先在 VS Code 打开 Git 仓库文件夹，再打开提交工作室。\n[打开提交工作室](command:gitWorkspaceStudio.open)",
+            "media": {
+              "markdown": "media/guide-history.md"
+            },
+            "completionEvents": [
+              "onCommand:gitWorkspaceStudio.open"
+            ]
+          },
+          {
+            "id": "inspectChanges",
+            "title": "2. 查看提交和文件差异",
+            "description": "选择历史节点查看变更，勾选已查看文件；在编辑器右键文件可追踪历史。\n[查看当前文件历史](command:gitWorkspaceStudio.fileHistory)",
+            "media": {
+              "markdown": "media/guide-history.md"
+            },
+            "completionEvents": [
+              "onCommand:gitWorkspaceStudio.fileHistory"
+            ]
+          },
+          {
+            "id": "reworkReview",
+            "title": "3. 重新编辑 Gerrit 提交",
+            "description": "在提交详情选择“重新编辑此提交”，选择审核方式、基线和新分支。修改后重新暂存并提交。",
+            "media": {
+              "markdown": "media/guide-rework.md"
+            }
+          },
+          {
+            "id": "checkEnvironment",
+            "title": "4. 检查环境并准备反馈",
+            "description": "查看 Git、提交身份和 hook 是否就绪；复制不含路径与身份的诊断摘要。\n[检查本地环境](command:gitWorkspaceStudio.diagnostics)",
+            "media": {
+              "markdown": "media/guide-diagnostics.md"
+            },
+            "completionEvents": [
+              "onCommand:gitWorkspaceStudio.diagnostics"
+            ]
+          }
+        ]
       }
     ],
     "viewsContainers": {
@@ -133,18 +198,25 @@
     "compile": "tsc -p .",
     "watch": "tsc -w -p .",
     "check": "tsc --noEmit -p . && node --check media/main.js && node --check media/graph.js && node --check media/rpc.js && node --check media/review.js",
-    "test": "npm run compile && node --test test/*.test.cjs",
+    "test": "npm run compile && node --test --test-concurrency=2 test/*.test.cjs",
     "test:ui": "node --test test/preview.spec.cjs",
     "test:host": "npm run compile && node scripts/test-host.cjs",
     "preview": "node scripts/make-preview.cjs",
+    "screenshots": "node scripts/capture-marketplace.cjs",
     "package": "node scripts/package.cjs",
     "vscode:prepublish": "npm run compile"
+  },
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "11.0.30"
+    }
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",
     "@types/node": "^22.0.0",
     "@types/vscode": "1.95.0",
-    "@vscode/vsce": "^3.7.1",
+    "@vscode/test-electron": "2.5.2",
+    "@vscode/vsce": "4.1.1",
     "typescript": "^5.9.0"
   }
 }

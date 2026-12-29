@@ -23,7 +23,7 @@ const specs = [
 const commits = specs.map(([n, parents, subject, ref]) => ({ hash: hash(n), parents: parents.map(hash), subject, refs: ref ? [ref] : [], author: n % 3 === 0 ? "Workspace Team" : "You", date: "2026-12-" + String(22 + Math.floor(n / 3)).padStart(2, "0") + "T10:" + String(n * 3 % 60).padStart(2, "0") + ":00+08:00" }));
 const files = [{ path: "src/workspace/recovery.ts", status: "M", additions: 12, deletions: 3 }, { path: "src/components/history-panel.ts", status: "M", additions: 28, deletions: 7 }, { path: "test/recovery.test.ts", status: "A", additions: 54, deletions: 0 }];
 const patch = "diff --git a/src/workspace/recovery.ts b/src/workspace/recovery.ts\nindex 61df821..a7b1c2e 100644\n--- a/src/workspace/recovery.ts\n+++ b/src/workspace/recovery.ts\n@@ -18,8 +18,14 @@ export async function restoreWorkspace(id: string) {\n   const checkpoint = await findCheckpoint(id);\n   const current = await repository.status();\n \n-  await repository.switch(checkpoint.branch);\n+  // 返回之前，先保留当前工作现场\n+  await saveCheckpoint(current);\n+  await repository.switch(checkpoint.originalBranch);\n \n-  return { restored: true };\n+  if (checkpoint.stashHash) {\n+    await repository.applyStash(checkpoint.stashHash, {\n+      restoreIndex: true,\n+    });\n+  }\n+  return { restored: true, backupRetained: true };\n }";
-const state = { version: "0.5.1", revision: 1, gerrit: null, repositories: [{ root: "D:\\projects\\demo-repository", name: "demo-repository" }], maxLimit: 3000, snapshot: {
+const state = { version: require("../package.json").version, revision: 1, gerrit: null, repositories: [{ root: "D:\\projects\\demo-repository", name: "demo-repository" }], maxLimit: 3000, snapshot: {
   root: "D:\\projects\\demo-repository", name: "demo-repository", commits, limit: 150, historyRef: "all", hasMore: false, activeRework: null,
   refs: [{ name: "main", fullName: "refs/heads/main", hash: hash(12), kind: "branch" }, { name: "work/history-panel", fullName: "refs/heads/work/history-panel", hash: hash(15), kind: "branch" }, { name: "feat/commit-graph", fullName: "refs/heads/feat/commit-graph", hash: hash(13), kind: "branch" }, { name: "v0.1.0", fullName: "refs/tags/v0.1.0", hash: hash(7), kind: "tag" }],
   comparisonRef: "", team: { remotes: ["origin"], upstream: "refs/remotes/origin/main", lastFetch: null, comparison: { ref: "refs/remotes/origin/main", ahead: 3, behind: 0, localOnly: [hash(15), hash(14), hash(13)], otherOnly: [], limited: false } },
@@ -36,6 +36,7 @@ const state = { version: "0.5.1", revision: 1, gerrit: null, repositories: [{ ro
 } };
 function shim(initial, commitFiles, examplePatch) {
   let state = structuredClone(initial), saved = structuredClone(window.__gwsPreviewSaved || {}), lastOperation = null, operation = null;
+  let hostSaved = window.__gwsPreviewHostSaved ? structuredClone(window.__gwsPreviewHostSaved) : undefined, preferenceSequence = 0;
   window.__gwsPreviewRequests = [];
   const allCommits = state.snapshot.commits;
   const remoteRef = { name: "origin/main", fullName: "refs/remotes/origin/main", hash: initial.snapshot.refs[0].hash, kind: "remote" };
@@ -71,12 +72,27 @@ function shim(initial, commitFiles, examplePatch) {
   }
   window.acquireVsCodeApi = function () { return { getState: function () { return saved; }, setState: function (value) { saved = value; window.__gwsPreviewSaved = value; }, postMessage: function (message) {
     window.__gwsPreviewRequests.push(structuredClone(message));
-    const passive = ["bootstrap", "sync", "detail", "diff", "copyHash", "showLog"].includes(message.command);
+    message = structuredClone(message);
+    const passive = ["bootstrap", "sync", "detail", "diff", "copyHash", "showLog", "savePreferences", "showGuide", "diagnostics", "copyDiagnostics"].includes(message.command);
     if (!passive) operation = { requestId: message.requestId, clientId: message.clientId, command: message.command };
+    if (message.command === "bootstrap" && window.__gwsPreviewEarlyState) setTimeout(function () { window.postMessage({ type: "state", clientId: message.clientId, value: structuredClone(state) }, "*"); }, 30);
+    if (message.command === "savePreferences" && message.sequence > preferenceSequence && !window.__gwsPreviewSaveFailure) {
+      preferenceSequence = message.sequence; hostSaved = structuredClone(message.value); window.__gwsPreviewHostSaved = structuredClone(hostSaved);
+    }
     setTimeout(function () {
+      if (message.command === "savePreferences" && window.__gwsPreviewSaveFailure) { window.postMessage({ type: "response", requestId: message.requestId, clientId: message.clientId, error: "预览：本地存储写入失败" }, "*"); return; }
       const s = state.snapshot; let value = null;
       switch (message.command) {
-        case "bootstrap": case "sync": value = { state: operation ? undefined : state, operation, receipt: lastOperation && lastOperation.clientId === message.clientId && lastOperation.requestId === message.waitingFor ? lastOperation : undefined }; break;
+        case "bootstrap": case "sync": value = { state: operation ? undefined : state, operation, receipt: lastOperation && lastOperation.clientId === message.clientId && lastOperation.requestId === message.waitingFor ? lastOperation : undefined, preferences: { found: hostSaved !== undefined, state: hostSaved || {} } }; break;
+        case "savePreferences": value = { pruned: false }; break;
+        case "showGuide": value = { message: "预览：扩展中会打开 VS Code 使用引导" }; break;
+        case "copyDiagnostics": value = { message: "预览：已生成不含路径与身份的诊断摘要" }; break;
+        case "diagnostics": value = { nextView: "diagnostics", diagnostics: { checkedAt: new Date().toISOString(), checks: [
+          { label: "扩展版本", value: state.version, status: "info" }, { label: "VS Code", value: "示例宿主", status: "info" },
+          { label: "Git", value: "git version 2.47.0（示例）", status: "ok" }, { label: "提交身份", value: "已配置（具体身份不显示）", status: "ok" },
+          { label: "Gerrit commit-msg hook", value: "未找到可执行钩子", status: "info", hint: "使用 Gerrit 时，按服务器说明安装 hook；此处仅为示例。" },
+          { label: "本地界面数据", value: "已建立工作区存储", status: "info", hint: "草稿和查看进度保存在当前工作区。" }
+        ] } }; break;
         case "refresh": case "selectRepository": case "addRepository": case "loadMore": value = state; break;
         case "historyRef": s.historyRef = message.ref; value = state; break;
         case "comparisonRef": s.comparisonRef = message.ref; value = state; break;
@@ -136,6 +152,7 @@ function shim(initial, commitFiles, examplePatch) {
         case "worktree": value = { message: "扩展内会选择父目录并创建真实 Git worktree；此处为界面预览。" }; break;
         case "nativeDiff": value = { message: "在编辑器安装扩展后，可打开原生左右对比。" }; break;
       }
+      if (window.__gwsPreviewViewRequestAfter === message.command) state.viewRequest = { id: "preview-view-request", view: "diagnostics" };
       state.revision++; updateSnapshot();
       if (["stage", "unstage", "commit", "restore"].includes(message.command)) value.state = state;
       const response = { type: "response", requestId: message.requestId, clientId: message.clientId, value: structuredClone(value) };

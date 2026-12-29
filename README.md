@@ -2,6 +2,10 @@
 
 独立的 VS Code / Cursor 扩展：查看 Git 提交关系图、文件差异，在历史提交上新建分支或独立工作树继续开发，并保存和恢复原来的工作现场。
 
+Visualize Git commits and file changes, continue work from historical nodes, and rework Gerrit submissions while retaining the original commits and workspace backups.
+
+![提交关系图、文件变更和本地查看进度（示例数据）](docs/images/history.png)
+
 这是一个独立项目，与 Daily 工作台没有运行、源码或依赖关系。扩展直接调用编辑器所在机器的 Git；在 Remote SSH / WSL 中则运行在对应远端环境。
 
 ## 安装与打开
@@ -11,16 +15,18 @@
 从 [GitHub Releases](https://github.com/niangui1/git-workspace-studio/releases) 下载对应版本的 VSIX 安装包；同一版本提供 SHA-256 校验文件。源码本地打包的安装包保存在 release/ 目录。
 
 1. 在编辑器的扩展页点击右上角 `…`，选择 **从 VSIX 安装…**。
-2. 选择下载的 `git-workspace-studio-0.5.1.vsix`。
+2. 选择下载的 `git-workspace-studio-0.6.0.vsix`。
 3. 打开任意 Git 仓库，点击左侧 Git Workspace Studio 图标，再点击 **打开 Git 提交工作室**。也可使用底部 **Git Studio**，或命令面板中的 **Git Workspace Studio: 打开提交工作室**。
 
 安装到 VS Code 也可以运行：
 
 ~~~powershell
-code --install-extension ./git-workspace-studio-0.5.1.vsix
+code --install-extension ./git-workspace-studio-0.6.0.vsix
 ~~~
 
-Cursor 使用其扩展页的“从 VSIX 安装”。本项目不上传到扩展市场，不要求登录。
+Cursor 使用其扩展页的“从 VSIX 安装”。当前可通过 GitHub VSIX 安装；Marketplace 资料和验证流程已准备，正式上架仍需绑定拥有权限的 Publisher。安装 VSIX 不要求登录。发布步骤见 [上架指南](docs/MARKETPLACE.md)，团队试用见 [预发布与反馈](docs/PREVIEW.md)，数据处理见 [隐私说明](docs/PRIVACY.md)。
+
+首次使用可在左侧选择 **首次使用引导**，或在工作室进入 **帮助与诊断**。诊断只读取当前环境，检查 Git、提交身份、仓库发现与 Gerrit hook，可复制不含路径、身份、服务器地址或凭据的摘要。
 
 ## 主要工作流
 
@@ -28,7 +34,7 @@ Cursor 使用其扩展页的“从 VSIX 安装”。本项目不上传到扩展�
 
 **追踪一个文件**：在编辑器或资源管理器中右键“查看文件历史”，也可点击提交详情、节点比较或工作区文件旁的历史图标。文件历史从所选版本回溯一个路径，并跟随 Git 识别的重命名；点选记录可查看当时的提交与该文件的差异。起始版本可选 HEAD、分支、标签或已导入的审核。继续加载固定在第一次查询解析出的提交，不随分支移动改变，每次增加 100 条，最多 500 条。需要更早历史时，可从较早提交的文件入口继续追踪。未提交内容不在历史中；合并记录仍以实际父提交为准，文件差异沿用第一父提交语义。
 
-**记录查看进度**：提交详情和节点比较的文件列表支持手动勾选“已查看”，显示完成数量并可重置。标记按仓库、具体提交或比较的两端及方向分别保存；新 patch set 使用新的提交编号，因此不会继承旧版本的勾选。标记与提交草稿一起保存在当前 Webview 的本地状态，支持页内切换和页面重载；关闭整个面板或编辑器后不保证恢复，不同步到 Gerrit。最多保留 200 组上下文，每组最多 3000 个文件。
+**记录查看进度**：提交详情和节点比较的文件列表支持手动勾选“已查看”，显示完成数量并可重置。标记按仓库、具体提交或比较的两端及方向分别保存；新 patch set 使用新的提交编号，因此不会继承旧版本的勾选。标记与提交草稿一起保存到 VS Code 当前工作区存储，关闭面板、重启编辑器后在同一工作区可恢复，不同步到 Gerrit。首次打开新版时自动迁移仍可读取的旧页面数据。最多保留 100 份草稿、200 组查看上下文，每组最多 3000 个文件，总计约 2 MiB；达到上限时清理较旧条目并提示，保留的草稿不会被截断。恢复以已收到保存成功回执的数据为准。
 
 **看团队提交**：点击“获取团队更新”，选择仓库已有的 remote（只有一个时直接使用）。扩展获取该远程的分支到远程跟踪引用，切到全部历史范围，并显示本插件上次成功获取的时间；“本地刷新”只重读本地 Git。可按作者筛选已加载提交。选中团队目标分支（如 origin/main）后，显示当前分支与目标各自独有的提交数，点击计数可筛选，节点也有差异标记。默认跟随当前分支配置的 upstream；没有上游时请手动选择目标。
 
@@ -48,11 +54,19 @@ Cursor 使用其扩展页的“从 VSIX 安装”。本项目不上传到扩展�
 
 **Gerrit 修改后重新提交**：点选对应提交，点击“重新编辑此提交”。先选择继续原审核还是新建审核，再选原父提交或正确的基线分支。扩展在新分支上把这一次提交的改动放回暂存区，并载入原提交说明；新建审核会从草稿末尾移除原 Change-Id / Gerrit Link。修改文件后再次暂存并提交即可得到替换后的本地提交。继续原审核时，若 Gerrit 上已 abandon，需先在 Gerrit Restore Change 再上传；新建审核则应使用新的审核标识。完整示例见 [Gerrit 使用说明](docs/GERRIT.md)。
 
+![将历史提交变更重新放回暂存区，修改后重新提交（示例数据）](docs/images/rework.png)
+
+![按项目查询团队 Gerrit 审核与 patch set（示例数据）](docs/images/reviews.png)
+
 **提交**：工作区更改分为未暂存和已暂存。可逐个或全部暂存、取消暂存；提交仅包含已暂存内容。提交说明支持多行，`Ctrl/⌘ + Enter` 提交。提交执行仓库原有 Git hooks 和签名配置，用户身份沿用本机 Git 配置。首次提交也受支持。
 
 **长时间等待与重新打开面板**：只读详情请求超过 30 秒会提示重试；提交、暂存、切换等操作超过 30 秒则进入结果核对，保留操作锁，并提供“核对操作状态”。若原操作仍在执行，先完成编辑器确认框、签名或 Git hook，插件会继续核对；收到原结果后更新界面，不自动重放操作。关闭后重新打开面板也会等待尚未完成的操作。扩展宿主重启后无法找回内存中的执行结果，请先核对实际历史、暂存区和恢复记录。
 
 提交期间可以继续编辑下一次提交的说明；成功后仅清理与本次提交内容一致的草稿，新输入的文字会保留。重新编辑结束时，草稿也会从审核现场正确转到当前分支。
+
+界面底部显示草稿与查看进度的保存状态；保存失败时保留当前页面内容，并提供独立的“重试保存”。存储请求不占用 Git 写操作锁，也不替换 Git 操作回执。草稿按仓库、分支及重新编辑现场隔离。工作区标识变化、新窗口打开单独目录或切换远端环境，会使用对应工作区的独立存储。
+
+支持深色、浅色与高对比度主题；文字随 VS Code 界面字号缩放。Tab 遍历控件，Enter / Space 激活按钮；提交图可使用 ↑ / ↓、Home / End 选择节点。异步刷新会保留仍存在控件的键盘焦点和输入选区。
 
 **上传前核对依赖**：进入“提交前检查”，选 Gerrit 目标分支并检查。插件列出当前 HEAD 相对目标分支的独有提交，标记缺失或多个审核标识、多个提交复用同一标识、合并提交、目标分支独有提交，以及没有可见共同祖先的情况。检查只读，不上传代码、不改写历史，也不代表 Gerrit 接受保证。超过 200 个独有提交时只检查最近 200 个，并明确提示不完整。
 
@@ -97,7 +111,11 @@ npm run package
 
 在 VS Code 打开此项目并按 F5，可启动扩展开发窗口。编译后的宿主代码在 `dist/`，Webview 源码在 `media/`，Git 操作和恢复流程在 `src/git.ts`。扩展没有运行时 npm 依赖。
 
-UI 测试在 Windows 默认使用 Edge，其他平台使用 Playwright Chromium（先运行 `npx playwright install chromium`），可用 `PLAYWRIGHT_CHANNEL` 覆盖。宿主测试使用隔离配置启动本机 VS Code，可用 `VSCODE_EXECUTABLE` 指定安装路径，不修改日常编辑器配置。GitHub Actions 在 Windows / macOS / Linux 运行 Git 测试，并在 Chromium 中验证界面；标签与版本号一致且全部检查通过后，自动打包并发布 VSIX 与校验文件。
+UI 测试在 Windows 默认使用 Edge，其他平台使用 Playwright Chromium（先运行 `npx playwright install chromium`），可用 `PLAYWRIGHT_CHANNEL` 覆盖。宿主测试使用隔离配置启动本机 VS Code，可用 `VSCODE_EXECUTABLE` 指定安装路径。设置 `VSCODE_VERSION=1.95.0` 或 `stable` 时，通过官方测试下载库取得对应宿主；两种选择不能同时设置。不修改日常编辑器配置，版本与结果记录在 `test-results/host-*.json`。
+
+GitHub Actions 在 Windows / macOS Intel / Linux 运行 Git 测试，在 Chromium 中验证界面，并在 Linux 真实 VS Code 1.95.0 与 stable 宿主中验证激活和主要工作流。全部通过后才打包；版本标签还会发布 VSIX 与 SHA-256。构建工具需要 Node.js 22+；扩展宿主兼容性由最低版实机测试单独验证。开发依赖不打入 VSIX，扩展无运行时 npm 依赖。`npm audit` 检查开发依赖；vsce 的 minimatch 使用已修复版本的局部 override，升级打包器时应重新核对是否还需要此项。
+
+`npm run screenshots` 从交互预览重新生成原创图标 PNG 和商店截图；截图使用示例数据，不是用户仓库或真实 Gerrit 服务器。
 
 测试在系统临时目录创建独立仓库，配置隔离的提交身份与空 hooks，验证实际 Git 的首次提交、合并、重命名、worktree、混合暂存状态、现场往返、备份引用、忽略文件覆盖保护、冲突阻止与锁文件。团队测试使用本地 bare remote 和两份工作副本，验证同事推送、分支差异、自定义 refspec 隔离、Gerrit 引用导入与工作现场保持。它不会操作你当前项目的分支或文件，也不会访问真实团队服务器。
 

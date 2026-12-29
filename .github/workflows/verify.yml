@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, node: '20' }
+          - { os: ubuntu-latest, node: '22' }
           - { os: windows-latest, node: '24' }
           # Explicit Intel image avoids the arm64 capacity queue of macos-latest.
           - { os: macos-15-intel, node: '24' }
@@ -60,9 +60,38 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  host:
+    name: VS Code host / ${{ matrix.vscode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        vscode: ['1.95.0', 'stable']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+          package-manager-cache: false
+      - run: npm ci
+      - run: xvfb-run -a npm run test:host
+        env:
+          VSCODE_VERSION: ${{ matrix.vscode }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: host-results-${{ matrix.vscode }}
+          path: |
+            test-results/host-*.log
+            test-results/host-*.json
+          retention-days: 7
+          if-no-files-found: ignore
+
   package:
     name: Package verified source
-    needs: [git, webview]
+    needs: [git, webview, host]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

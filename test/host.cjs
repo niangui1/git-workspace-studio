@@ -6,7 +6,10 @@ const { runGit } = require("../dist/git.js");
 
 exports.run = async function () {
   console.log("GWS_HOST_STAGE: activating development extension");
-  const extension = vscode.extensions.getExtension("local-workbench.git-workspace-studio");
+  console.log("GWS_HOST_VERSION: " + vscode.version);
+  if (process.env.GWS_HOST_EXPECTED && !["stable", "local"].includes(process.env.GWS_HOST_EXPECTED)) assert.equal(vscode.version, process.env.GWS_HOST_EXPECTED);
+  const manifest = require("../package.json");
+  const extension = vscode.extensions.getExtension(manifest.publisher + "." + manifest.name);
   assert.ok(extension, "Extension should be discovered by VS Code");
   const studio = await extension.activate(); assert.ok(extension.isActive);
   assert.ok(studio, "Test mode should expose the production message handler");
@@ -62,5 +65,18 @@ exports.run = async function () {
   await request("unstage", { paths: ["smoke.txt"] });
   assert.equal(await runGit(repository, ["diff", "--cached", "--name-only"]), "");
   assert.match(await runGit(repository, ["diff", "--", "smoke.txt"]), /second staged version/);
-  console.log("GWS_HOST_SMOKE_OK: activation, real webview session, editor file history, worktree overview, Git documents, dirty editor save, stage, commit, unstage and refreshed native INDEX diff");
+  console.log("GWS_HOST_STAGE: testing workspace persistence through panel closure and real storage");
+  const receipt = studio.lastOperation, originalClient = studio.clientId;
+  await studio.receive({ command: "savePreferences", clientId: studio.clientId, requestId: ++requestId, sequence: 1000000, value: { drafts: { [repository + "\0main\0"]: "host persisted draft" }, reviews: [{ key: JSON.stringify([repository, "commit", "", hash]), paths: ["smoke.txt"] }], onboardingDismissed: true } }, studio.panel);
+  assert.equal(studio.lastOperation, receipt, "Background storage cannot replace a Git receipt");
+  studio.panel.dispose(); await studio.open();
+  const reopened = Date.now() + 20000;
+  while ((!studio.clientId || studio.clientId === originalClient) && Date.now() < reopened) await new Promise(resolve => setTimeout(resolve, 100));
+  assert.ok(studio.clientId && studio.clientId !== originalClient);
+  const persisted = await studio.preferences.read(); assert.equal(persisted.state.drafts[repository + "\0main\0"], "host persisted draft");
+  assert.equal(persisted.state.reviews[0].paths[0], "smoke.txt");
+  await vscode.commands.executeCommand("gitWorkspaceStudio.guide");
+  const report = await studio.diagnostics(); assert.ok(report.checks.some(check => check.label === "Git" && check.status === "ok"));
+  assert.equal(JSON.stringify(report).includes(repository), false);
+  console.log("GWS_HOST_SMOKE_OK: activation, real webview session, file history, worktrees, Git documents, dirty editor save, stage, commit, unstage, native INDEX diff, workspace persistence, walkthrough and diagnostics");
 };

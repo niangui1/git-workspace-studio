@@ -3,7 +3,7 @@
   else root.GwsRpc = factory();
 })(typeof globalThis === "object" ? globalThis : this, function () {
   "use strict";
-  const passiveCommands = ["bootstrap", "sync", "detail", "diff", "copyHash", "showLog"];
+  const passiveCommands = ["bootstrap", "sync", "detail", "diff", "copyHash", "showLog", "savePreferences", "showGuide", "diagnostics", "copyDiagnostics"];
   class Client {
     constructor(options) {
       this.send = options.send;

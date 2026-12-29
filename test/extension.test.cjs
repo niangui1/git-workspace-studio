@@ -6,11 +6,11 @@ const path = require("node:path");
 const { createRequire } = require("node:module");
 
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
-function fixture() {
+function fixture(storage = new Map()) {
   const messages = [], panels = [];
   const disposable = { dispose() {} };
   const uri = value => ({ toString: () => String(value) });
-  const vscode = { StatusBarAlignment: { Left: 1 }, ViewColumn: { One: 1 },
+  const vscode = { StatusBarAlignment: { Left: 1 }, ViewColumn: { One: 1 }, version: "1.95.0", env: {},
     workspace: { isTrusted: true, getConfiguration: () => ({ get: (_, fallback) => fallback }), registerTextDocumentContentProvider: () => disposable },
     window: { createOutputChannel: () => ({ ...disposable, appendLine() {} }), createStatusBarItem: () => ({ ...disposable, show() {} }),
       createWebviewPanel: () => {
@@ -23,12 +23,13 @@ function fixture() {
   const filename = path.resolve(__dirname, "../dist/extension.js"), realRequire = createRequire(filename);
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(filename, "utf8"), { exports: module.exports, module, require: name => name === "vscode" ? vscode : realRequire(name), URLSearchParams, setTimeout, clearTimeout, process, console }, { filename });
-  const studio = new module.exports.Studio({ extensionUri: uri("extension") });
+  const workspaceState = { get: (key, fallback) => storage.has(key) ? structuredClone(storage.get(key)) : fallback, update: async (key, value) => { storage.set(key, structuredClone(value)); } };
+  const studio = new module.exports.Studio({ extensionUri: { ...uri("extension"), fsPath: path.resolve(__dirname, "..") }, extension: { id: "local-workbench.git-workspace-studio", packageJSON: { version: "test" } }, workspaceState });
   studio.state = async () => ({ revision: 1, snapshot: { root: "repo" } });
   studio.selected = "repo";
   const request = (command, requestId, clientId = "current-client-123", extra = {}) => ({ command, requestId, clientId, repository: "repo", ...extra });
   const send = async (command, id, clientId, extra) => studio.receive(request(command, id, clientId, extra), studio.panel);
-  return { studio, vscode, messages, panels, send, request };
+  return { studio, vscode, messages, panels, send, request, storage, workspaceState };
 }
 
 test("closing and reopening a panel cannot deliver an old operation response to its replacement", async t => {
@@ -109,4 +110,46 @@ test("worktree opening verifies repository membership before opening a new edito
   await f.send("openWorktree", 2, undefined, { path: "unregistered" }); assert.match(f.messages.at(-1).error, /unregistered/); assert.equal(calls.length, 0);
   await f.send("openWorktree", 3, undefined, { path: "registered" });
   assert.deepEqual(roots, ["unregistered", "registered"]); assert.equal(calls[0][0], "vscode.openFolder"); assert.equal(calls[0][1].fsPath, "verified-root"); assert.equal(calls[0][2].forceNewWindow, true);
+});
+
+test("host storage survives panel disposal and extension recreation without replacing a Git operation receipt", async t => {
+  const storage = new Map(), f = fixture(storage); t.after(() => f.studio.dispose()); await f.studio.open(); await f.send("bootstrap", 1);
+  assert.equal(f.messages.at(-1).value.preferences.found, false);
+  f.studio.dispatch = async () => ({ hash: "kept-receipt" }); await f.send("commit", 2);
+  const value = { drafts: { ["repo\0main\0"]: "retained draft" }, reviews: [{ key: JSON.stringify(["repo", "commit", "", "hash"]), paths: ["a.ts"] }] };
+  await f.send("savePreferences", 3, undefined, { sequence: 2, value });
+  await f.send("savePreferences", 4, undefined, { sequence: 1, value: { drafts: { obsolete: "old" } } });
+  assert.equal(f.messages.at(-1).value.stale, true);
+  await f.send("sync", 5, undefined, { waitingFor: 2 }); assert.equal(f.messages.at(-1).value.receipt.value.hash, "kept-receipt");
+  f.panels[0].dispose(); await f.studio.open(); await f.send("bootstrap", 1, "new-panel-client-456");
+  assert.equal(f.messages.at(-1).value.preferences.state.drafts["repo\0main\0"], "retained draft");
+  const recreated = fixture(storage); t.after(() => recreated.studio.dispose()); await recreated.studio.open(); await recreated.send("bootstrap", 1);
+  assert.equal(recreated.messages.at(-1).value.preferences.state.reviews[0].paths[0], "a.ts");
+});
+
+test("background persistence is allowed during a Git operation and a replacement waits for accepted storage", async t => {
+  const f = fixture(); t.after(() => f.studio.dispose()); await f.studio.open(); await f.send("bootstrap", 1);
+  const git = deferred(), disk = deferred(); f.studio.dispatch = () => git.promise;
+  const running = f.send("commit", 2); const update = f.workspaceState.update;
+  f.workspaceState.update = async (...args) => { await disk.promise; return update(...args); };
+  const saving = f.send("savePreferences", 3, undefined, { sequence: 1, value: { drafts: { main: "latest" } } });
+  f.panels[0].dispose(); await f.studio.open(); let connected = false;
+  const bootstrap = f.send("bootstrap", 1, "replacement-client-456").then(() => { connected = true; });
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(connected, false);
+  disk.resolve(); await saving; await bootstrap;
+  assert.equal(f.messages.at(-1).value.preferences.state.drafts.main, "latest"); assert.equal(f.messages.at(-1).value.operation.command, "commit");
+  git.resolve({ hash: "created" }); await running;
+});
+
+test("diagnostics summarize configuration without exposing repository paths, identity or server details", async t => {
+  const f = fixture(); t.after(() => f.studio.dispose());
+  let clipboard = ""; f.vscode.version = "1.95.0"; f.vscode.env = { clipboard: { writeText: async value => { clipboard = value; } } };
+  f.studio.selected = "private-repository-name"; f.studio.repositories = new Map([[f.studio.selected, { root: __dirname }]]);
+  f.studio.connection = () => ({ url: "https://private-server.example", username: "private-user" });
+  const result = await f.studio.dispatch({ command: "diagnostics" });
+  assert.ok(result.diagnostics.checks.some(check => check.label === "Git"));
+  await f.studio.dispatch({ command: "copyDiagnostics" });
+  for (const secret of [__dirname, "private-server.example", "private-user", "private-repository-name"]) {
+    assert.equal(JSON.stringify(result).includes(secret), false); assert.equal(clipboard.includes(secret), false);
+  }
 });

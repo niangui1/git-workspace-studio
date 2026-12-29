@@ -298,3 +298,96 @@ test("worktree overview displays per-directory state, locks and missing paths, a
   await page.screenshot({ path: path.join(root, "test-results/worktrees.png"), fullPage: true }); await page.setViewportSize({ width: 420, height: 950 }); assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.deepEqual(errors, []); await page.close();
 });
+
+test("host preferences migrate legacy state and survive a fresh panel without stale Webview data resurrecting cleared progress", async () => {
+  if (!browser) browser = await launch();
+  const key = "D:\\projects\\demo-repository\0work/history-panel\0";
+  const page = await browser.newPage();
+  await page.addInitScript(key => { window.__gwsPreviewSaved = { drafts: { [key]: "legacy draft" } }; }, key);
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href); await page.getByLabel("文件差异", { exact: true }).waitFor();
+  await page.getByRole("checkbox", { name: "已查看 src/components/history-panel.ts", exact: true }).check();
+  await page.getByRole("button", { name: "工作区更改", exact: true }).click(); assert.equal(await page.getByLabel("提交说明", { exact: true }).inputValue(), "legacy draft");
+  await page.getByLabel("提交说明", { exact: true }).fill("persisted in the host");
+  await page.waitForFunction(() => document.getElementById("storage-status")?.textContent.includes("已保存到当前工作区"));
+  const host = await page.evaluate(() => window.__gwsPreviewHostSaved), stale = await page.evaluate(() => window.__gwsPreviewSaved); await page.close();
+  const restored = await browser.newPage();
+  await restored.addInitScript(({ host, stale, key }) => { window.__gwsPreviewHostSaved = host; window.__gwsPreviewSaved = { ...stale, drafts: { [key]: "obsolete local draft" } }; }, { host, stale, key });
+  await restored.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href); await restored.getByLabel("文件差异", { exact: true }).waitFor();
+  assert.equal(await restored.getByRole("checkbox", { name: "已查看 src/components/history-panel.ts", exact: true }).isChecked(), true);
+  await restored.getByRole("button", { name: "重置查看进度", exact: true }).click();
+  await restored.getByRole("button", { name: "工作区更改", exact: true }).click(); assert.equal(await restored.getByLabel("提交说明", { exact: true }).inputValue(), "persisted in the host");
+  await restored.waitForFunction(() => document.getElementById("storage-status")?.textContent.includes("已保存到当前工作区"));
+  const cleared = await restored.evaluate(() => window.__gwsPreviewHostSaved); await restored.close();
+  const fresh = await browser.newPage(); await fresh.addInitScript(({ cleared, stale }) => { window.__gwsPreviewHostSaved = cleared; window.__gwsPreviewSaved = stale; }, { cleared, stale });
+  await fresh.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href); await fresh.getByLabel("文件差异", { exact: true }).waitFor();
+  assert.equal(await fresh.getByRole("checkbox", { name: "已查看 src/components/history-panel.ts", exact: true }).isChecked(), false); await fresh.close();
+});
+
+test("edits made before a delayed bootstrap survive hydration and storage failures can be retried independently", async () => {
+  if (!browser) browser = await launch();
+  const page = await browser.newPage(); const errors = []; page.on("pageerror", error => errors.push(error.message));
+  await page.addInitScript(() => {
+    window.__gwsPreviewEarlyState = true; window.__gwsPreviewDelays = { bootstrap: 1600 };
+    window.__gwsPreviewHostSaved = { drafts: { ["D:\\projects\\demo-repository\0work/history-panel\0"]: "older host text" }, reviews: [], onboardingDismissed: false };
+  });
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href); await page.getByRole("button", { name: "工作区更改", exact: true }).click();
+  const area = page.getByLabel("提交说明", { exact: true }); await area.fill("typed before bootstrap");
+  await page.waitForFunction(() => document.getElementById("storage-status")?.textContent.includes("已保存到当前工作区")); assert.equal(await area.inputValue(), "typed before bootstrap");
+  await page.evaluate(() => { window.__gwsPreviewSaveFailure = true; }); await area.fill("still editable while storage fails");
+  await page.getByRole("button", { name: "重试保存", exact: true }).waitFor();
+  assert.equal(await page.locator(".shell").getAttribute("aria-busy"), "false");
+  await page.evaluate(() => { window.__gwsPreviewSaveFailure = false; }); await page.getByRole("button", { name: "重试保存", exact: true }).click();
+  await page.waitForFunction(() => document.getElementById("storage-status")?.textContent.includes("已保存到当前工作区"));
+  assert.equal(await area.inputValue(), "still editable while storage fails");
+  assert.equal(await page.getByRole("button", { name: "重试保存", exact: true }).count(), 0);
+  assert.equal(await page.evaluate(() => window.__gwsPreviewRequests.filter(item => ["commit", "stage", "restore"].includes(item.command)).length), 0);
+  assert.deepEqual(errors, []); await page.close();
+});
+
+test("walkthrough entry, dismissible onboarding and diagnostics work with keyboard navigation", async () => {
+  if (!browser) browser = await launch(); const page = await browser.newPage();
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href); await page.getByLabel("文件差异", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "不再显示使用提示", exact: true }).click(); assert.equal(await page.getByLabel("首次使用提示", { exact: true }).count(), 0);
+  assert.equal(await page.evaluate(() => window.__gwsPreviewHostSaved.onboardingDismissed), true);
+  const history = page.getByRole("button", { name: "提交历史", exact: true }); await history.focus(); await history.press("Enter");
+  await page.getByLabel("文件差异", { exact: true }).waitFor(); assert.equal(await history.evaluate(node => document.activeElement === node), true);
+  await page.locator(".commit-row").first().focus(); await page.keyboard.press("End"); await page.getByLabel("文件差异", { exact: true }).waitFor();
+  assert.equal(await page.locator(".commit-row").last().evaluate(node => document.activeElement === node), true);
+  await page.keyboard.press("Home"); await page.getByLabel("文件差异", { exact: true }).waitFor(); assert.equal(await page.locator(".commit-row").first().evaluate(node => document.activeElement === node), true);
+  await page.getByRole("button", { name: "帮助与诊断", exact: true }).click(); await page.getByLabel("环境诊断结果", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "打开使用引导", exact: true }).click(); await page.getByRole("button", { name: "复制诊断摘要", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector(".shell")?.getAttribute("aria-busy") === "false");
+  assert.equal(await page.getByRole("button", { name: "复制诊断摘要", exact: true }).evaluate(node => document.activeElement === node), true);
+  const requests = await page.evaluate(() => window.__gwsPreviewRequests); assert.ok(requests.some(item => item.command === "showGuide")); assert.ok(requests.some(item => item.command === "copyDiagnostics"));
+  await page.close();
+});
+
+test("dark, light and high contrast themes honor editor font size and remain usable in a narrow window", async () => {
+  if (!browser) browser = await launch(); const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } });
+  const errors = []; page.on("pageerror", error => errors.push(error.message)); await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href); await page.getByLabel("文件差异", { exact: true }).waitFor();
+  for (const theme of ["dark", "light", "high-contrast", "high-contrast-light"]) {
+    await page.evaluate(theme => {
+      document.body.className = "vscode-" + theme;
+      const light = theme === "light" || theme === "high-contrast-light", high = theme.includes("high-contrast");
+      const vars = { "editor-background": light ? "#ffffff" : "#111419", "sideBar-background": light ? "#f3f3f3" : "#161a20", "foreground": light ? "#202124" : "#f4f4f4", "descriptionForeground": light ? "#525252" : "#c0c0c0", "input-background": light ? "#eeeeee" : "#252525", "widget-border": light ? "#888888" : "#777777", "list-hoverBackground": light ? "#e5e5e5" : "#303030", "list-inactiveSelectionBackground": light ? "#dce5ef" : "#303849", "testing-iconPassed": light ? "#116329" : "#79d8b3", "textLink-foreground": light ? "#005fb8" : "#91b4ff", "focusBorder": high ? light ? "#000000" : "#ffff00" : "#007acc" };
+      for (const [key, value] of Object.entries(vars)) document.documentElement.style.setProperty("--vscode-" + key, value);
+    }, theme);
+    for (const size of [13, 18]) {
+      await page.evaluate(size => document.documentElement.style.setProperty("--vscode-font-size", size + "px"), size);
+      const font = await page.locator(".commit-subject").first().evaluate(node => parseFloat(getComputedStyle(node).fontSize)); assert.equal(font, size);
+      for (const width of [1440, 420]) { await page.setViewportSize({ width, height: 1050 }); assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, theme + "/" + size + "/" + width); }
+    }
+    await page.screenshot({ path: path.join(root, "test-results/theme-" + theme + ".png"), fullPage: true });
+  }
+  await page.getByRole("button", { name: "帮助与诊断", exact: true }).click(); await page.getByLabel("环境诊断结果", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); assert.deepEqual(errors, []); await page.close();
+});
+
+test("a diagnostics command received during rework opens after the operation without losing its draft", async () => {
+  if (!browser) browser = await launch(); const page = await browser.newPage();
+  await page.addInitScript(() => { window.__gwsPreviewViewRequestAfter = "rework"; });
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href); await page.getByLabel("文件差异", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "重新编辑此提交", exact: true }).click(); await page.getByLabel("环境诊断结果", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "工作区更改", exact: true }).click(); assert.match(await page.getByLabel("提交说明", { exact: true }).inputValue(), /重新修改后新建 Gerrit 审核/);
+  assert.equal(await page.evaluate(() => window.__gwsPreviewRequests.filter(item => item.command === "rework").length), 1); await page.close();
+});

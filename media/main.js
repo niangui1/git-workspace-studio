@@ -14,11 +14,50 @@
   let preflight = null, preflightTarget = "";
   let fileHistory = null, fileHistoryPath = "", fileHistoryRef = "HEAD", worktrees = null, worktreesPending = false, fileRequestPending = null, lastFileRequest = "";
   const savedState = vscode.getState() || {};
-  const savedDrafts = savedState.drafts || {};
-  const reviews = new GwsReview.Store(savedState.reviews);
+  const savedDrafts = Object.assign(Object.create(null), savedState.drafts || {});
+  let reviews = new GwsReview.Store(savedState.reviews);
+  let onboardingDismissed = savedState.onboardingDismissed === true, onboardingTouched = false;
+  let persistenceReady = false, saveSequence = 0, savedSequence = 0, persistenceError = "", persistenceNote = "";
+  const touchedDrafts = new Set(), touchedReviews = new Set();
+  let diagnostics = null, diagnosticsPending = false, lastViewRequest = "", pendingViewRequest = "", focusMemory = null;
   let draft = "", draftKey = "";
-  function persist() { vscode.setState({ drafts: savedDrafts, reviews: reviews.toJSON() }); }
-  function persistDraft() { if (draftKey) savedDrafts[draftKey] = draft; persist(); }
+  function localPreferences() { return { drafts: Object.assign(Object.create(null), savedDrafts), reviews: reviews.toJSON(), onboardingDismissed: onboardingDismissed }; }
+  function storageStatus() { return persistenceError || persistenceNote || (!persistenceReady ? "正在读取本地界面数据" : savedSequence < saveSequence ? "正在保存草稿与查看进度…" : "草稿与查看进度已保存到当前工作区"); }
+  function updateStorageStatus() { const node = document.getElementById("storage-status"); if (node) node.textContent = storageStatus(); }
+  function persist(context) {
+    if (context) touchedReviews.add(context);
+    vscode.setState(Object.assign({ storageVersion: persistenceReady ? 1 : savedState.storageVersion }, localPreferences()));
+    if (!persistenceReady || closed) return;
+    const sequence = ++saveSequence, value = localPreferences(); updateStorageStatus();
+    void rpc.request("savePreferences", { sequence: sequence, value: value }).then(function (result) {
+      if (closed) return;
+      savedSequence = Math.max(savedSequence, sequence);
+      if (sequence !== saveSequence) return;
+      const hadError = Boolean(persistenceError); persistenceError = "";
+      persistenceNote = result && result.pruned ? "本地数据已达容量上限，较旧条目已清理；当前页面内容仍保留。" : "";
+      if (hadError) render(); else updateStorageStatus();
+    }, function () {
+      if (closed || sequence !== saveSequence) return;
+      persistenceError = "草稿与查看进度尚未保存到编辑器。当前页面仍保留内容，请重试保存。"; render();
+    });
+  }
+  function persistDraft() {
+    if (!draftKey || savedDrafts[draftKey] === draft) return;
+    delete savedDrafts[draftKey]; savedDrafts[draftKey] = draft; touchedDrafts.add(draftKey); persist();
+  }
+  function hydratePreferences(value) {
+    if (persistenceReady || !value || !value.state) return;
+    const local = localPreferences(), stored = value.found ? value.state : local;
+    const mergedDrafts = Object.assign(Object.create(null), stored.drafts || {});
+    touchedDrafts.forEach(function (key) { mergedDrafts[key] = local.drafts[key]; });
+    const mergedReviews = new Map((stored.reviews || []).map(function (entry) { return [entry.key, entry]; }));
+    touchedReviews.forEach(function (key) { mergedReviews.delete(key); const entry = local.reviews.find(function (entry) { return entry.key === key; }); if (entry) mergedReviews.set(key, entry); });
+    Object.keys(savedDrafts).forEach(function (key) { delete savedDrafts[key]; }); Object.assign(savedDrafts, mergedDrafts);
+    reviews = new GwsReview.Store(Array.from(mergedReviews.values()));
+    if (!onboardingTouched) onboardingDismissed = stored.onboardingDismissed === true;
+    if (draftKey && !touchedDrafts.has(draftKey) && Object.prototype.hasOwnProperty.call(savedDrafts, draftKey)) draft = savedDrafts[draftKey];
+    persistenceReady = true; persist();
+  }
   let scroll = 0;
   const symbols = {
     graph: ["M6 5v14", "M18 7v4c0 4-12 1-12 6", "M8.4 5a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0", "M20.4 5a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0", "M8.4 19a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0"],
@@ -71,6 +110,7 @@
     try {
       const value = await request(bootstrap || !data ? "bootstrap" : "sync", { waitingFor: recovery && !recovery.external ? recovery.requestId : undefined });
       const waiting = recovery; recovery = null;
+      hydratePreferences(value.preferences);
       if (value.state) applyState(value.state);
       if (value.receipt) rpc.accept(value.receipt);
       else if (waiting && !waiting.external && !value.operation) rpc.reject(waiting.requestId, new Error("已重新读取实际状态，但未找到上次操作的结果。请核对历史、暂存区和恢复记录后再继续；操作未自动重试。"));
@@ -90,10 +130,13 @@
   function completeCommit(submitted) {
     if (!submitted) return;
     if (draftKey === submitted.key) { if (draft === submitted.message) { draft = ""; submitted.cleared = true; } persistDraft(); }
-    else if (savedDrafts[submitted.key] === submitted.message) { savedDrafts[submitted.key] = ""; persist(); }
+    else if (savedDrafts[submitted.key] === submitted.message) { savedDrafts[submitted.key] = ""; touchedDrafts.add(submitted.key); persist(); }
   }
   function flushPendingReads() {
-    if (busy || !snapshot()) return;
+    if (busy) return;
+    if (pendingViewRequest) { const next = pendingViewRequest; pendingViewRequest = ""; navigate(next); return; }
+    if (diagnosticsPending && view === "diagnostics") { diagnosticsPending = false; void action("diagnostics", {}, "检查本地环境"); return; }
+    if (!snapshot()) return;
     if (fileRequestPending && fileRequestPending.root === snapshot().root) {
       const next = fileRequestPending; fileRequestPending = null;
       void action("fileHistory", { path: next.path, ref: next.ref, limit: 100 }, "读取文件历史");
@@ -125,6 +168,7 @@
       if (value && value.preflight) preflight = value.preflight;
       if (value && value.fileHistory) { fileHistory = value.fileHistory; fileHistoryPath = fileHistory.path; fileHistoryRef = fileHistory.ref; }
       if (value && value.worktrees) worktrees = value.worktrees;
+      if (value && value.diagnostics) diagnostics = value.diagnostics;
       if (value && value.gerritPage) {
         const query = args && args.query ? args.query : "status:open";
         gerritPage = args && args.offset && gerritPage && query === loadedGerritQuery ? { changes: gerritPage.changes.concat(value.gerritPage.changes.filter(function (item) { return !gerritPage.changes.some(function (existing) { return existing.number === item.number; }); })), more: value.gerritPage.more, next: value.gerritPage.next } : value.gerritPage;
@@ -163,6 +207,7 @@
       fileHistory = null; fileHistoryPath = ""; fileHistoryRef = "HEAD"; worktrees = null; worktreesPending = view === "worktrees"; fileRequestPending = null;
     }
     if (value.fileRequest && value.fileRequest.id !== lastFileRequest && current && value.fileRequest.root === current.root) { lastFileRequest = value.fileRequest.id; fileRequestPending = value.fileRequest; }
+    if (value.viewRequest && value.viewRequest.id !== lastViewRequest && value.viewRequest.view === "diagnostics") { lastViewRequest = value.viewRequest.id; pendingViewRequest = "diagnostics"; }
     if (preflight && current && (preflight.head !== current.status.head || preflight.branch !== current.status.branch || preflight.dirty !== current.status.files.length || preflight.operation !== current.status.operation || !current.refs.some(function (ref) { return ref.fullName === preflight.target && ref.hash === preflight.targetHash; }))) preflight = null;
     if (!value.gerrit || JSON.stringify(previousConnection) !== JSON.stringify(value.gerrit)) { gerritPage = null; loadedGerritQuery = ""; reviewSelections.clear(); }
     if (current && authorFilter && !current.commits.some(function (commit) { return commit.author === authorFilter; })) authorFilter = "";
@@ -201,6 +246,7 @@
     if (next === "comparison" && comparison && comparison.files[0]) void selectDiff({ scope: "range", base: comparison.from.hash, hash: comparison.to.hash, path: comparison.files[0].path });
     if (next === "fileHistory" && fileHistory && fileHistory.entries.length) { const item = fileHistory.entries.find(function (item) { return item.commit.hash === selectedHash; }) || fileHistory.entries[0]; void selectCommit(item.commit.hash, item.path); }
     worktreesPending = next === "worktrees" && !worktrees;
+    diagnosticsPending = next === "diagnostics" && !diagnostics;
     flushPendingReads();
   }
   function date(value, full) { const d = new Date(value); return Number.isNaN(d.getTime()) ? value : d.toLocaleString("zh-CN", full ? { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" } : { month: "2-digit", day: "2-digit" }); }
@@ -216,6 +262,7 @@
       b.append(icon(item[2], 17), el("span", "nav-text", item[1]), el("span", "count", item[3])); b.onclick = function () { navigate(item[0]); }; nav.append(b);
     });
     group.append(nav); side.append(group);
+    const help = button("帮助与诊断", "shield", function () { navigate("diagnostics"); }, "nav-item help-nav"); if (view === "diagnostics") help.setAttribute("aria-current", "page"); side.append(help);
     const card = el("div", "repo-card"); card.append(el("div", "eyebrow", "当前工作现场"), el("strong", "", s ? s.name : "未选择仓库"));
     const branch = el("div", "branch-name"); branch.append(icon("branch", 13), el("span", "", s ? s.status.branch || "detached HEAD" : "—")); card.append(branch);
     if (s) card.append(el("div", "repo-path", s.root)); side.append(card);
@@ -245,6 +292,7 @@
     if (view === "preflight") { content.querySelector(".eyebrow").textContent = "Review preflight"; content.querySelector("h1").textContent = "提交审核前，先核对依赖。"; content.querySelector("p").textContent = "检查当前分支相对目标的提交链、审核标识和基线状态。"; }
     if (view === "fileHistory") { content.querySelector(".eyebrow").textContent = "File history"; content.querySelector("h1").textContent = "沿着文件，追踪每一次修改。"; content.querySelector("p").textContent = "从文件追溯提交，跟随 Git 识别的重命名，并查看当时的逐行变更。"; }
     if (view === "worktrees") { content.querySelector(".eyebrow").textContent = "Git worktrees"; content.querySelector("h1").textContent = "把并行工作，放在一起看。"; content.querySelector("p").textContent = "核对各工作树的分支、未提交文件和冲突，在新窗口继续对应的任务。"; }
+    if (view === "diagnostics") { content.querySelector(".eyebrow").textContent = "Getting started"; content.querySelector("h1").textContent = "从这里，开始你的提交工作。"; content.querySelector("p").textContent = "查看使用步骤、检查本地环境，并准备反馈所需的信息。"; }
     if (s) { const good = !s.status.files.length && !s.status.operation; const pill = el("div", "status-pill" + (good ? " good" : "")); pill.append(el("i", "dot"), document.createTextNode(s.status.operation ? "正在 " + s.status.operation : good ? "工作区干净" : s.status.files.length + " 个文件有修改")); wrapper.append(pill); }
     return wrapper;
   }
@@ -276,7 +324,7 @@
     commits.forEach(function (commit, index) {
       const row = el("button", "commit-row" + (commit.hash === selectedHash ? " selected" : "")); row.title = commit.subject + "\n" + commit.hash; row.setAttribute("aria-label", commit.subject + " " + commit.hash.slice(0, 8));
       row.id = "commit-" + commit.hash;
-      row.onkeydown = function (event) { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); const next = commits[index + (event.key === "ArrowDown" ? 1 : -1)]; if (next) { void selectCommit(next.hash); const target = document.getElementById("commit-" + next.hash); if (target) { target.focus(); target.scrollIntoView({ block: "nearest" }); } } } };
+      row.onkeydown = function (event) { if (!event.altKey && !event.ctrlKey && !event.metaKey && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) { event.preventDefault(); const targetIndex = event.key === "Home" ? 0 : event.key === "End" ? commits.length - 1 : index + (event.key === "ArrowDown" ? 1 : -1); const next = commits[targetIndex]; if (next) { void selectCommit(next.hash); const target = document.getElementById("commit-" + next.hash); if (target) { target.focus(); target.scrollIntoView({ block: "nearest" }); } } } };
       row.append(commitSvg(Object.assign({}, graph.rows[index], { merge: commit.parents.length > 1 }), width)); row.setAttribute("aria-pressed", String(commit.hash === selectedHash));
       const content = el("div", "commit-info"); content.append(el("div", "commit-subject", commit.subject || "（无提交说明）"));
       const meta = el("div", "commit-meta"); meta.append(el("code", "", commit.hash.slice(0, 7)), el("span", "commit-author", commit.author));
@@ -334,7 +382,7 @@
   function reviewProgress(files, spec) {
     const context = GwsReview.key(snapshot().root, spec), count = reviews.count(context, files);
     const bar = el("div", "review-progress"); bar.setAttribute("aria-label", "本地查看进度");
-    bar.append(el("span", "", "已查看 " + count + " / " + files.length + " 个文件"), button("重置查看进度", "refresh", function () { reviews.clear(context); persist(); render(); }, "button small", !count));
+    bar.append(el("span", "", "已查看 " + count + " / " + files.length + " 个文件"), button("重置查看进度", "refresh", function () { reviews.clear(context); persist(context); render(); }, "button small", !count));
     bar.append(el("div", "helper", "仅保存在本编辑器的本地查看标记，不代表 Gerrit 评分或审核通过。")); return bar;
   }
 
@@ -343,7 +391,7 @@
     const row = el("div", "file-row review-file" + (viewed ? " viewed" : "") + (diffSpec && diffSpec.scope === spec.scope && diffSpec.hash === spec.hash && diffSpec.base === spec.base && diffSpec.path === file.path ? " selected" : ""));
     row.title = file.originalPath ? file.originalPath + " → " + file.path : file.path;
     const checkbox = el("input", "checkbox"); checkbox.type = "checkbox"; checkbox.id = "viewed-" + spec.hash + "-" + encodeURIComponent(file.path); checkbox.checked = viewed; checkbox.setAttribute("aria-label", "已查看 " + file.path);
-    checkbox.onchange = function () { reviews.set(context, file.path, checkbox.checked); persist(); render(); };
+    checkbox.onchange = function () { reviews.set(context, file.path, checkbox.checked); persist(context); render(); };
     const name = el("button", "file-name mono", file.path); name.title = row.title; name.onclick = function () { void selectDiff(Object.assign({}, spec, { path: file.path })); };
     row.append(checkbox, el("span", "file-status " + file.status, file.status), name);
     if (file.additions === null) row.append(el("span", "tag", "二进制"));
@@ -577,16 +625,46 @@
     main.append(list);
   }
 
+  function renderDiagnostics(main) {
+    const intro = el("section", "team-card getting-started"); intro.append(el("h2", "", "第一次使用"));
+    const steps = el("ol");
+    ["打开 Git 仓库，点选提交查看文件和逐行差异。", "从历史节点继续开发：创建新分支或独立 worktree。", "Gerrit 重新提交：选择“重新编辑此提交”，确认审核方式和基线，修改后重新暂存、提交。", "上传前运行“提交前检查”，核对依赖链和审核标识；上传仍使用团队原有流程。"].forEach(function (text) { steps.append(el("li", "", text)); });
+    intro.append(steps, button("打开使用引导", "history", function () { void request("showGuide").catch(function (failure) { toast(failure.message); }); }, "button", busy)); main.append(intro);
+    const heading = el("div", "toolbar"); heading.append(el("h2", "", "本地环境诊断"), button("重新检查环境", "refresh", function () { void action("diagnostics", {}, "检查本地环境"); }, "button", busy), button("复制诊断摘要", "copy", function () { void action("copyDiagnostics", {}, "生成诊断摘要"); }, "button", busy || !diagnostics)); main.append(heading);
+    if (!diagnostics) { main.append(empty("正在检查本地环境", "只读取配置，不执行 hook 或访问远端。", "shield")); return; }
+    const list = el("div", "review-list diagnostics-list"); list.setAttribute("aria-label", "环境诊断结果");
+    diagnostics.checks.forEach(function (check) {
+      const card = el("article", "review-card diagnostic-check"); const line = el("div", "team-heading");
+      line.append(el("h3", "", check.label), el("span", "tag " + (check.status === "warning" ? "warning" : check.status === "ok" ? "success" : ""), check.status === "warning" ? "需处理" : check.status === "ok" ? "就绪" : "信息"));
+      card.append(line, el("div", "", check.value)); if (check.hint) card.append(el("p", "helper", check.hint)); list.append(card);
+    }); main.append(list);
+    const note = el("p", "team-card helper", "诊断摘要不包含仓库路径、姓名、邮箱、服务器地址和凭据。复制后仍可在提交反馈前检查内容。草稿和查看进度只在当前 VS Code 工作区保存；远程窗口保存在对应远端环境。检查时间：" + date(diagnostics.checkedAt, true)); main.append(note);
+  }
+
+  function focusKey(node) {
+    if (!node || !app.contains(node)) return null;
+    return node.id ? "id:" + node.id : node.tagName + ":" + (node.getAttribute("aria-label") || node.title || node.textContent);
+  }
+
   function render() {
     const active = document.activeElement;
-    const focusedId = active && active.id;
-    const selection = focusedId && (active.tagName === "INPUT" || active.tagName === "TEXTAREA") ? [active.selectionStart, active.selectionEnd] : null;
+    const focusedKey = focusKey(active);
+    if (focusedKey) {
+      const peers = Array.from(app.querySelectorAll("button,input,textarea,select,summary,a[href]")).filter(function (node) { return focusKey(node) === focusedKey; });
+      focusMemory = { key: focusedKey, index: peers.indexOf(active), selection: active.tagName === "INPUT" || active.tagName === "TEXTAREA" ? [active.selectionStart, active.selectionEnd] : null };
+    }
     const previousList = document.getElementById("commit-list"); if (previousList) scroll = previousList.scrollTop;
     const s = snapshot(); const shell = el("div", "shell"); shell.setAttribute("aria-busy", String(busy)); shell.append(sidebar(s));
     const main = el("main", "main"); main.append(topbar(s), title(s));
     if (recovery) { const notice = el("div", "banner note"); notice.setAttribute("role", "status"); notice.append(el("span", "", "正在核对上一次操作的结果。若编辑器有确认框或 Git 钩子仍在运行，请先完成它。其他操作会在核对结束后恢复。")); main.append(notice); }
     if (error) { const banner = el("div", "banner"); banner.setAttribute("role", "alert"); banner.append(el("span", "", error), iconButton("关闭提示", "close", function () { error = ""; render(); })); main.append(banner); }
+    if (persistenceError) { const banner = el("div", "banner"); banner.setAttribute("role", "alert"); banner.append(el("span", "", persistenceError), button("重试保存", "refresh", function () { persist(); }, "button")); main.append(banner); }
+    if (data && persistenceReady && !onboardingDismissed && view !== "diagnostics") {
+      const welcome = el("section", "banner note welcome"); welcome.setAttribute("aria-label", "首次使用提示");
+      welcome.append(el("span", "", "第一次使用？先看历史节点、重新编辑和恢复工作现场的操作步骤。"), button("查看使用步骤", "history", function () { navigate("diagnostics"); }, "button small"), iconButton("不再显示使用提示", "close", function () { onboardingDismissed = true; onboardingTouched = true; persist(); render(); })); main.append(welcome);
+    }
     if (!data) main.append(empty("连接本地仓库", "正在读取 Git 状态与提交历史…", "folder"));
+    else if (view === "diagnostics") renderDiagnostics(main);
     else if (!s) { const box = empty("打开你的第一个 Git 仓库", "在编辑器打开仓库文件夹，或选择本地目录。", "folder"); box.append(button("选择仓库目录", "plus", function () { void action("addRepository", {}, "打开仓库"); }, "button primary", busy)); main.append(box); }
     else if (view === "history") renderHistory(main, s);
     else if (view === "fileHistory") renderFileHistory(main, s);
@@ -597,9 +675,14 @@
     else if (view === "preflight") renderPreflight(main, s);
     else renderRecovery(main, s);
     const footer = el("footer", "footer"); const left = el("span"); left.append(icon("shield", 12), document.createTextNode("历史开发使用新分支 · 工作现场保留可恢复备份"));
-    footer.append(left, el("span", "", "Git Workspace Studio  /  " + (data && data.version ? data.version : "0.5.1"))); main.append(footer); shell.append(main); app.replaceChildren(shell);
+    const storage = el("span", "storage-status", storageStatus()); storage.id = "storage-status"; storage.setAttribute("role", "status");
+    footer.append(left, storage, el("span", "", "Git Workspace Studio  /  " + (data && data.version ? data.version : "0.6.0"))); main.append(footer); shell.append(main); app.replaceChildren(shell);
     const currentList = document.getElementById("commit-list"); if (currentList) currentList.scrollTop = scroll;
-    if (focusedId) { const replacement = document.getElementById(focusedId); if (replacement) { replacement.focus({ preventScroll: true }); if (selection && selection[0] !== null) replacement.setSelectionRange(selection[0], selection[1]); } }
+    if (focusMemory) {
+      const candidates = Array.from(app.querySelectorAll("button,input,textarea,select,summary,a[href]")).filter(function (node) { return focusKey(node) === focusMemory.key; });
+      const replacement = candidates[focusMemory.index];
+      if (replacement) { replacement.focus({ preventScroll: true }); const selection = focusMemory.selection; if (selection && selection[0] !== null && typeof replacement.setSelectionRange === "function") replacement.setSelectionRange(selection[0], selection[1]); }
+    }
   }
 
   window.addEventListener("message", function (event) {
@@ -611,6 +694,7 @@
     else if (message.type === "error") { error = message.message; render(); }
   });
   window.addEventListener("pagehide", function () { closed = true; if (recoveryTimer) clearTimeout(recoveryTimer); rpc.dispose(); });
+  app.addEventListener("pointerdown", function (event) { if (!event.target.closest("button,input,textarea,select,summary,a[href]")) focusMemory = null; });
   render();
   void synchronize(true);
 })();

@@ -2,7 +2,8 @@ import * as vscode from "vscode";
 import * as path from "node:path";
 import * as fs from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { GitError, GitRepository, validatePath } from "./git";
+import { GitError, GitRepository, runGit, validatePath } from "./git";
+import { WorkspacePreferences } from "./preferences";
 import { reviewIds } from "./gerrit";
 import { parseReviewRef } from "./team";
 import { GerritClient, normalizeGerritUrl } from "./gerrit-client";
@@ -31,9 +32,13 @@ class Launcher implements vscode.TreeDataProvider<vscode.TreeItem> {
     open.iconPath = new vscode.ThemeIcon("git-merge");
     open.command = { command: "gitWorkspaceStudio.open", title: "打开 Git 提交工作室" };
     open.tooltip = "提交关系图 · 文件差异 · 历史开发 · 工作现场恢复";
-    const help = new vscode.TreeItem("从任意提交开始，保存每次工作现场");
+    const help = new vscode.TreeItem("首次使用引导");
     help.iconPath = new vscode.ThemeIcon("history");
-    return [open, help];
+    help.command = { command: "gitWorkspaceStudio.guide", title: "首次使用引导" };
+    const diagnostics = new vscode.TreeItem("环境诊断与反馈");
+    diagnostics.iconPath = new vscode.ThemeIcon("pulse");
+    diagnostics.command = { command: "gitWorkspaceStudio.diagnostics", title: "环境诊断与反馈" };
+    return [open, help, diagnostics];
   }
 }
 
@@ -52,6 +57,9 @@ export class Studio implements vscode.Disposable {
   private lastOperation?: Response;
   private fileRequest?: { id: string; root: string; path: string; ref: string };
   private stateRevision = 0;
+  private readonly preferences: WorkspacePreferences;
+  private preferenceSequence = 0;
+  private viewRequest?: { id: string; view: string };
   private virtualRevision = 0;
   private readonly directoryRoots = new Map<string, string>();
   private readonly watches = new Map<string, vscode.Disposable>();
@@ -60,6 +68,7 @@ export class Studio implements vscode.Disposable {
   private statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 8);
 
   constructor(private readonly context: vscode.ExtensionContext) {
+    this.preferences = new WorkspacePreferences(context.workspaceState);
     this.statusBar.text = "$(git-merge) Git Studio";
     this.statusBar.tooltip = "打开 Git 提交工作室";
     this.statusBar.command = "gitWorkspaceStudio.open";
@@ -151,7 +160,16 @@ export class Studio implements vscode.Disposable {
       if (comparisonRef && !refs.some(ref => ref.fullName === comparisonRef)) comparisonRef = "";
     }
     const snapshot = repository ? await repository.snapshot(limit, historyRef, comparisonRef) : null;
-    return { revision, repositories: [...this.repositories.values()].map(repository => ({ root: repository.root, name: path.basename(repository.root) })), snapshot, maxLimit: 3000, version: this.context.extension.packageJSON.version as string, gerrit: repository ? this.connection(repository) : null, fileRequest: this.fileRequest?.root === repository?.root ? this.fileRequest : undefined };
+    return { revision, repositories: [...this.repositories.values()].map(repository => ({ root: repository.root, name: path.basename(repository.root) })), snapshot, maxLimit: 3000, version: this.context.extension.packageJSON.version as string, gerrit: repository ? this.connection(repository) : null, fileRequest: this.fileRequest?.root === repository?.root ? this.fileRequest : undefined, viewRequest: this.viewRequest };
+  }
+
+  async showGuide(): Promise<void> {
+    await vscode.commands.executeCommand("workbench.action.openWalkthrough", this.context.extension.id + "#gitWorkspaceStudio.start", false);
+  }
+
+  async showDiagnostics(): Promise<void> {
+    this.viewRequest = { id: randomBytes(12).toString("hex"), view: "diagnostics" };
+    await this.open();
   }
 
   async showFileHistory(uri?: vscode.Uri): Promise<void> {
@@ -200,11 +218,22 @@ export class Studio implements vscode.Disposable {
     if (!raw || typeof raw !== "object") return;
     const message = raw as Message;
     if (!Number.isSafeInteger(message.requestId) || message.requestId < 1 || typeof message.command !== "string" || typeof message.clientId !== "string" || !/^[a-zA-Z0-9-]{8,128}$/.test(message.clientId)) return;
-    if (message.command === "bootstrap") this.clientId = message.clientId;
+    if (message.command === "bootstrap" && message.clientId !== this.clientId) { this.clientId = message.clientId; this.preferenceSequence = 0; }
     if (message.clientId !== this.clientId) return;
     if (!vscode.workspace.isTrusted) { await this.reply(panel, message, undefined, "当前工作区尚未受信任，请信任后重新打开提交工作室。"); return; }
+    if (message.command === "savePreferences") {
+      try {
+        if (!Number.isSafeInteger(message.sequence) || (message.sequence as number) < 1) throw new GitError("无效的保存序号。");
+        if ((message.sequence as number) <= this.preferenceSequence) { await this.reply(panel, message, { stale: true }); return; }
+        this.preferenceSequence = message.sequence as number;
+        const result = await this.preferences.save(message.value);
+        await this.reply(panel, message, result);
+      } catch { await this.reply(panel, message, undefined, "无法保存草稿和查看进度，请检查编辑器存储空间后重试。"); }
+      return;
+    }
     if (message.command === "bootstrap" || message.command === "sync") {
       try {
+        const preferences = await this.preferences.read();
         let state, warning: string | undefined;
         if (!this.busy) {
           try { state = await this.state(); }
@@ -212,7 +241,7 @@ export class Studio implements vscode.Disposable {
         }
         const receipt = this.lastOperation?.clientId === message.clientId && this.lastOperation.requestId === message.waitingFor ? this.lastOperation : undefined;
         if (warning && !receipt && !this.operation) throw new GitError("本地状态读取失败，请使用本地刷新重试。");
-        await this.reply(panel, message, { state, operation: this.operation ?? null, receipt, warning });
+        await this.reply(panel, message, { state, operation: this.operation ?? null, receipt, warning, preferences });
       } catch (error) { await this.reply(panel, message, undefined, this.errorText(error)); }
       return;
     }
@@ -220,7 +249,7 @@ export class Studio implements vscode.Disposable {
     if (typeof message.repository === "string" && message.repository !== this.selected) { await this.reply(panel, message, undefined, "仓库已切换，请在当前仓库重试。"); return; }
     const mutations = ["continue", "worktree", "restore", "stage", "unstage", "commit", "rework", "fetchTeam", "fetchReview", "gerritImport", "gerritCompare"];
     const mutation = mutations.includes(message.command);
-    const exclusive = !["detail", "diff", "copyHash", "showLog"].includes(message.command);
+    const exclusive = !["detail", "diff", "copyHash", "showLog", "showGuide", "diagnostics", "copyDiagnostics"].includes(message.command);
     if (this.operation?.clientId === message.clientId && this.operation.requestId === message.requestId) return;
     if (this.busy && exclusive) { await this.reply(panel, message, undefined, "另一个操作尚未完成，请稍候并核对操作状态。"); return; }
     if (exclusive) { this.busy = true; this.operation = { clientId: message.clientId, requestId: message.requestId, command: message.command, startedAt: new Date().toISOString() }; }
@@ -255,8 +284,43 @@ export class Studio implements vscode.Disposable {
   }
   private errorText(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
+  private async diagnostics() {
+    const checks: { label: string; value: string; status: "ok" | "warning" | "info"; hint?: string }[] = [];
+    const repository = this.selected ? this.repositories.get(this.selected) : undefined;
+    checks.push(
+      { label: "扩展版本", value: String(this.context.extension.packageJSON.version), status: "info" },
+      { label: "VS Code", value: vscode.version, status: "info" },
+      { label: "运行环境", value: process.platform + "/" + process.arch + " · " + (vscode.env.remoteName || "local"), status: "info" },
+      { label: "工作区信任", value: vscode.workspace.isTrusted ? "已信任" : "未信任", status: vscode.workspace.isTrusted ? "ok" : "warning" },
+      { label: "仓库发现", value: this.repositories.size + " 个本地仓库", status: repository ? "ok" : "warning", hint: repository ? undefined : "打开 Git 仓库文件夹，或使用上方“打开仓库”。" },
+    );
+    const git = await runGit(repository?.root ?? this.context.extensionUri.fsPath, ["--version"], { timeout: 8000 }).catch(() => "");
+    const match = /git version (\d+)\.(\d+)(?:\.(\d+))?/.exec(git);
+    const supported = match && (Number(match[1]) > 2 || Number(match[1]) === 2 && Number(match[2]) >= 40);
+    checks.push({ label: "Git", value: match ? match[0] : "无法运行", status: supported ? "ok" : "warning", hint: supported ? undefined : "需要 Git 2.40 或更高版本。安装后重新启动 VS Code；远程窗口需在远端安装。" });
+    if (repository) {
+      const identity = await runGit(repository.root, ["var", "GIT_AUTHOR_IDENT"], { timeout: 8000 }).then(() => true, () => false);
+      checks.push({ label: "提交身份", value: identity ? "已配置（具体身份不显示）" : "未就绪", status: identity ? "ok" : "warning", hint: identity ? undefined : "按团队要求配置 Git user.name 和 user.email，再进行提交。" });
+      const hook = await runGit(repository.root, ["rev-parse", "--git-path", "hooks/commit-msg"], { timeout: 8000 }).catch(() => "");
+      const hookStat = hook.trim() ? await fs.stat(path.resolve(repository.root, hook.trim())).catch(() => undefined) : undefined;
+      const hookReady = hookStat?.isFile() && (process.platform === "win32" || Boolean(hookStat.mode & 0o111));
+      checks.push({ label: "Gerrit commit-msg hook", value: hookReady ? "已找到（未执行）" : "未找到可执行钩子", status: hookReady ? "ok" : "info", hint: "使用 Gerrit 时，请按你们服务器提供的方法安装 hook；仅检测文件，不验证钩子的功能。" });
+      checks.push({ label: "Gerrit 连接", value: this.connection(repository) ? "已配置（地址和身份不显示）" : "未配置（可选）", status: "info", hint: "诊断不会访问远端；连接权限与审核状态以 Gerrit 实际响应为准。" });
+    }
+    const saved = await this.preferences.read();
+    checks.push({ label: "本地界面数据", value: saved.found ? "已建立工作区存储" : "首次使用，修改后自动保存", status: "info", hint: "提交草稿和查看进度保存在 VS Code 当前工作区，不写入仓库，不同步到云端。" });
+    return { checkedAt: new Date().toISOString(), checks };
+  }
+
   private async dispatch(message: Message): Promise<unknown> {
     switch (message.command) {
+      case "showGuide": await this.showGuide(); return null;
+      case "diagnostics": return { diagnostics: await this.diagnostics(), nextView: "diagnostics" };
+      case "copyDiagnostics": {
+        const report = await this.diagnostics();
+        await vscode.env.clipboard.writeText(["Git Workspace Studio diagnostics", ...report.checks.map(check => check.label + ": " + check.value + " [" + check.status + "]")].join("\n"));
+        return { message: "已复制诊断摘要；不包含仓库路径、身份、服务器地址或凭据。" };
+      }
       case "bootstrap": case "refresh": return this.state();
       case "selectRepository": {
         const root = text(message.root, "仓库路径", 4096); if (!this.repositories.has(root)) throw new GitError("仓库已关闭，请重新选择。");
@@ -531,6 +595,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<Studio
   context.subscriptions.push(studio, vscode.window.registerTreeDataProvider("gitWorkspaceStudio.launcher", new Launcher()),
     vscode.commands.registerCommand("gitWorkspaceStudio.open", () => studio.open()),
     vscode.commands.registerCommand("gitWorkspaceStudio.fileHistory", (uri?: vscode.Uri) => studio.showFileHistory(uri)),
+    vscode.commands.registerCommand("gitWorkspaceStudio.guide", () => studio.showGuide()),
+    vscode.commands.registerCommand("gitWorkspaceStudio.diagnostics", () => studio.showDiagnostics()),
     vscode.commands.registerCommand("gitWorkspaceStudio.refresh", () => studio.refresh()));
   await studio.initialize();
   // The isolated extension test runner exercises the real message handler without adding production commands.
