@@ -1,4 +1,4 @@
-# Git Workspace Studio 0.4.1
+# Git Workspace Studio 0.4.2
 
 独立 VS Code / Cursor 扩展，公开源码，MIT 许可，与 Daily 工作台分开。
 

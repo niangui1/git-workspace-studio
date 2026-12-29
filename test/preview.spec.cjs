@@ -229,3 +229,17 @@ test("a timed out detail read leaves a visible retry path", async () => {
   await page.getByRole("button", { name: "本地刷新", exact: true }).click(); await page.clock.runFor(300);
   await page.getByLabel("文件差异", { exact: true }).waitFor(); await page.close();
 });
+
+test("retrying a failed initial connection performs a fresh session handshake", async () => {
+  if (!browser) browser = await launch();
+  const page = await browser.newPage(); await page.clock.install();
+  await page.addInitScript(() => { window.__gwsPreviewDropResponses = ["bootstrap"]; });
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href);
+  await page.clock.fastForward(31000); await page.clock.runFor(100);
+  await page.getByRole("alert").filter({ hasText: "读取请求长时间未返回" }).waitFor();
+  await page.evaluate(() => { window.__gwsPreviewDropResponses = []; });
+  await page.getByRole("button", { name: "本地刷新", exact: true }).click(); await page.clock.runFor(300);
+  await page.getByLabel("文件差异", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.__gwsPreviewRequests.filter(item => item.command === "bootstrap").length), 2);
+  await page.close();
+});
