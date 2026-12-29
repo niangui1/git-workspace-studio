@@ -2,7 +2,7 @@
   "name": "git-workspace-studio",
   "displayName": "Git Workspace Studio",
   "description": "可视化 Git 与团队提交、Gerrit patch set 差异，从历史节点继续开发，重新编辑提交并保存恢复现场。",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "publisher": "local-workbench",
   "repository": {
     "type": "git",
@@ -61,6 +61,12 @@
         "title": "刷新提交工作室",
         "category": "Git Workspace Studio",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "gitWorkspaceStudio.fileHistory",
+        "title": "查看文件历史",
+        "category": "Git Workspace Studio",
+        "icon": "$(history)"
       }
     ],
     "viewsContainers": {
@@ -81,6 +87,20 @@
       ]
     },
     "menus": {
+      "editor/context": [
+        {
+          "command": "gitWorkspaceStudio.fileHistory",
+          "when": "resourceScheme == file",
+          "group": "gitWorkspaceStudio@1"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "gitWorkspaceStudio.fileHistory",
+          "when": "resourceScheme == file && !explorerResourceIsFolder",
+          "group": "gitWorkspaceStudio@1"
+        }
+      ],
       "view/title": [
         {
           "command": "gitWorkspaceStudio.open",
@@ -112,7 +132,7 @@
   "scripts": {
     "compile": "tsc -p .",
     "watch": "tsc -w -p .",
-    "check": "tsc --noEmit -p . && node --check media/main.js && node --check media/graph.js && node --check media/rpc.js",
+    "check": "tsc --noEmit -p . && node --check media/main.js && node --check media/graph.js && node --check media/rpc.js && node --check media/review.js",
     "test": "npm run compile && node --test test/*.test.cjs",
     "test:ui": "node --test test/preview.spec.cjs",
     "test:host": "npm run compile && node scripts/test-host.cjs",

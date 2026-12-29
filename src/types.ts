@@ -33,6 +33,13 @@ export interface Snapshot {
 }
 export interface CommitDetail { commit: Commit; body: string; files: CommitFile[]; base: string | null }
 export interface CommitComparison { from: Commit; to: Commit; files: CommitFile[] }
+export interface FileHistoryEntry { commit: Commit; path: string; originalPath?: string; status: string }
+export interface FileHistory { root: string; path: string; ref: string; startHash: string | null; entries: FileHistoryEntry[]; limit: number; hasMore: boolean }
+export interface WorktreeInfo {
+  path: string; head: string | null; branch: string | null; bare: boolean; detached: boolean;
+  locked: string | null; prunable: string | null; current: boolean; files: number | null; staged: number | null; conflicts: number | null; error?: string;
+}
+export interface WorktreeOverview { root: string; items: WorktreeInfo[]; total: number; limited: boolean; checkedAt: string }
 export interface ReviewPreflight {
   root: string; branch: string | null; head: string; target: string; targetHash: string;
   mergeBases: string[]; total: number; behind: number; dirty: number; operation: string | null; limited: boolean;

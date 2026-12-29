@@ -2,17 +2,16 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { ChangedFile, Checkpoint, Commit, CommitComparison, CommitDetail, CommitFile, DiffContent, DiffRequest, FetchRecord, GitRef, RepositoryStatus, ReviewMode, ReviewPreflight, Snapshot, TeamInfo } from "./types";
+import type { ChangedFile, Checkpoint, Commit, CommitComparison, CommitDetail, CommitFile, DiffContent, DiffRequest, FetchRecord, FileHistory, GitRef, RepositoryStatus, ReviewMode, ReviewPreflight, Snapshot, TeamInfo, WorktreeOverview } from "./types";
 import { prepareReviewMessage, reviewIds } from "./gerrit";
 import { parseReviewRef } from "./team";
+import { parseFileHistory, parseWorktrees } from "./history";
+import { GitError, validatePath } from "./validation";
+export { GitError, validatePath } from "./validation";
 
 const HASH = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const MAX_OUTPUT = 24 * 1024 * 1024;
 const RECOVERY_STATES = new Set(["preparing", "ready", "switched", "applying", "restored", "conflict", "failed"]);
-
-export class GitError extends Error {
-  constructor(message: string, public readonly code: number = 1) { super(message); this.name = "GitError"; }
-}
 
 export interface RunOptions { input?: string | Buffer; allowedCodes?: number[]; maxBytes?: number; timeout?: number }
 export async function runGit(root: string, args: string[], options: RunOptions = {}): Promise<string> {
@@ -25,7 +24,7 @@ async function runGitBytes(root: string, args: string[], options: RunOptions = {
   Object.assign(env, { GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0", GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", LC_ALL: "C.UTF-8" });
   // Apply literal matching only to commands that take our file paths. Inheriting
   // this setting in stash's internal cleanup can leave Unicode files behind.
-  if (["add", "restore", "rm", "diff", "diff-tree", "show"].includes(args[0])) env.GIT_LITERAL_PATHSPECS = "1";
+  if (["add", "restore", "rm", "diff", "diff-tree", "show", "log"].includes(args[0])) env.GIT_LITERAL_PATHSPECS = "1";
   return new Promise((resolve, reject) => {
     const child = spawn("git", ["--no-pager", "-c", "core.quotepath=false", "-c", "color.ui=false", ...args], {
       cwd: root, env, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
@@ -50,12 +49,6 @@ async function runGitBytes(root: string, args: string[], options: RunOptions = {
     });
     child.stdin.end(options.input);
   });
-}
-
-export function validatePath(value: string): void {
-  if (!value || value.includes("\0") || value.includes("\\") || path.posix.isAbsolute(value) || /^[a-zA-Z]:/.test(value) || value.split("/").some(part => part === ".." || part === ".git" || part === "")) {
-    throw new GitError("无效的仓库相对路径。");
-  }
 }
 
 export function parseStatus(raw: string): ChangedFile[] {
@@ -192,6 +185,58 @@ export class GitRepository {
     const current = checkpoints.find(item => item.kind === "rework" && item.rework && !item.completedHash && item.newBranch === status.branch && item.rework.baseHash === status.head && !["restored", "preparing", "ready"].includes(item.state));
     const team = await this.teamInfo(status, refs, comparisonRef);
     return { root: this.root, name: path.basename(this.root), status, commits: commits.slice(0, limit), refs, checkpoints, historyRef, limit, hasMore: commits.length > limit, activeRework: current?.rework ? { id: current.id, ...current.rework } : null, team, comparisonRef };
+  }
+
+  async fileHistory(file: string, ref = "HEAD", limit = 100): Promise<FileHistory> {
+    validatePath(file);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw new GitError("文件历史每次最多读取 500 条。");
+    let startHash: string | null;
+    if (ref === "HEAD") startHash = await this.optionalRef("HEAD");
+    else if (HASH.test(ref)) { await this.assertCommit(ref); startHash = ref; }
+    else startHash = await this.resolveRef(ref);
+    if (!startHash) return { root: this.root, path: file, ref, startHash, entries: [], limit, hasMore: false };
+    const raw = await runGit(this.root, ["log", "--follow", "--find-renames", "--name-status", "--no-ext-diff", "--no-textconv", "-z", "--decorate-refs-exclude=refs/git-workspace-studio/*", "--decorate-refs-exclude=refs/stash", "--format=%x00%H%x00%P%x00%an%x00%aI%x00%s%x00%D%x00", "--max-count=" + (limit + 1), startHash, "--", file]);
+    const entries = parseFileHistory(raw, file);
+    return { root: this.root, path: file, ref, startHash, entries: entries.slice(0, limit), limit, hasMore: entries.length > limit };
+  }
+
+  async linkedWorktree(directory: string): Promise<GitRepository> {
+    const items = parseWorktrees(await runGit(this.root, ["worktree", "list", "--porcelain", "-z"]));
+    const key = (value: string) => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
+    let requested: string;
+    try { requested = key(await fs.realpath(directory)); }
+    catch { throw new GitError("此目录不是当前仓库可打开的工作树，请刷新总览。"); }
+    const candidates = await Promise.all(items.map(async item => {
+      if (item.bare || item.prunable) return undefined;
+      try { return key(await fs.realpath(item.path)) === requested ? item : undefined; }
+      catch { return undefined; }
+    }));
+    const item = candidates.find(Boolean);
+    if (!item || item.bare || item.prunable) throw new GitError("此目录不是当前仓库可打开的工作树，请刷新总览。");
+    const repository = await GitRepository.open(item.path);
+    if (key(await fs.realpath(repository.commonDir)) !== key(await fs.realpath(this.commonDir))) throw new GitError("工作树已属于另一个仓库，请刷新后重试。");
+    return repository;
+  }
+
+  async worktrees(): Promise<WorktreeOverview> {
+    const all = parseWorktrees(await runGit(this.root, ["worktree", "list", "--porcelain", "-z"]));
+    const items = all.slice(0, 50); let next = 0;
+    const key = (value: string) => process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value);
+    const common = key(await fs.realpath(this.commonDir));
+    await Promise.all(Array.from({ length: Math.min(3, items.length) }, async () => {
+      while (next < items.length) {
+        const item = items[next++];
+        if (item.bare || item.prunable) continue;
+        try {
+          item.current = key(await fs.realpath(item.path)) === key(this.root);
+          const repository = item.current ? this : await GitRepository.open(item.path);
+          if (key(await fs.realpath(repository.commonDir)) !== common) throw new GitError("目录已属于其他仓库");
+          const status = await repository.status(); item.head = status.head; item.branch = status.branch ? "refs/heads/" + status.branch : null;
+          item.files = status.files.length; item.staged = status.files.filter(file => file.staged).length; item.conflicts = status.files.filter(file => file.conflict).length;
+        } catch (error) { item.error = error instanceof Error ? error.message : "无法读取此工作树"; }
+      }
+    }));
+    return { root: this.root, items, total: all.length, limited: all.length > items.length, checkedAt: new Date().toISOString() };
   }
 
   async remotes(): Promise<string[]> {

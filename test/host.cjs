@@ -25,6 +25,12 @@ exports.run = async function () {
   console.log("GWS_HOST_STAGE: verifying Git document and refreshing state");
   assert.equal(document.getText(), "host smoke\n");
   await vscode.commands.executeCommand("gitWorkspaceStudio.refresh");
+  console.log("GWS_HOST_STAGE: opening editor file history through the production command");
+  await vscode.commands.executeCommand("gitWorkspaceStudio.fileHistory", vscode.Uri.file(path.join(repository, "smoke.txt")));
+  const historyDeadline = Date.now() + 20000;
+  while ((studio.lastOperation?.value?.fileHistory?.path !== "smoke.txt" || studio.operation) && Date.now() < historyDeadline) await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(studio.lastOperation?.value?.fileHistory?.path, "smoke.txt", "Real webview should request the editor file's history");
+  assert.equal(studio.lastOperation.value.fileHistory.entries[0].commit.hash, hash);
   const connected = Date.now() + 20000;
   while (!studio.clientId && Date.now() < connected) await new Promise(resolve => setTimeout(resolve, 100));
   assert.ok(studio.clientId, "Real webview must finish its session handshake");
@@ -34,6 +40,7 @@ exports.run = async function () {
     await studio.receive({ command, requestId: id, clientId: studio.clientId, repository, ...args }, studio.panel);
     const response = studio.lastOperation; assert.equal(response.requestId, id); assert.equal(response.error, undefined); return response.value;
   };
+  const overview = await request("worktrees"); assert.equal(overview.worktrees.items.filter(item => item.current).length, 1); assert.equal(overview.worktrees.items[0].files, 0);
   console.log("GWS_HOST_STAGE: saving dirty editors, staging, comparing and committing through host dispatch");
   const file = vscode.Uri.file(path.join(repository, "smoke.txt")); const working = await vscode.workspace.openTextDocument(file);
   const edit = new vscode.WorkspaceEdit(); edit.insert(file, new vscode.Position(1, 0), "saved by extension\n");
@@ -55,5 +62,5 @@ exports.run = async function () {
   await request("unstage", { paths: ["smoke.txt"] });
   assert.equal(await runGit(repository, ["diff", "--cached", "--name-only"]), "");
   assert.match(await runGit(repository, ["diff", "--", "smoke.txt"]), /second staged version/);
-  console.log("GWS_HOST_SMOKE_OK: activation, real webview session, Git documents, dirty editor save, stage, commit, unstage and refreshed native INDEX diff");
+  console.log("GWS_HOST_SMOKE_OK: activation, real webview session, editor file history, worktree overview, Git documents, dirty editor save, stage, commit, unstage and refreshed native INDEX diff");
 };

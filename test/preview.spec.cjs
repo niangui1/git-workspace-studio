@@ -243,3 +243,58 @@ test("retrying a failed initial connection performs a fresh session handshake", 
   assert.equal(await page.evaluate(() => window.__gwsPreviewRequests.filter(item => item.command === "bootstrap").length), 2);
   await page.close();
 });
+
+test("file history opens from a changed file, follows rename paths and selects that file's diff", async () => {
+  if (!browser) browser = await launch();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } }); const errors = []; page.on("pageerror", error => errors.push(error.message));
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href); await page.getByLabel("文件差异", { exact: true }).waitFor();
+  const file = "src/components/history-panel.ts";
+  await page.getByRole("button", { name: "查看文件历史 " + file, exact: true }).click();
+  await page.locator(".file-history-row").nth(3).waitFor();
+  assert.equal(await page.getByLabel("文件历史路径", { exact: true }).inputValue(), file);
+  assert.match(await page.locator(".file-history-row").nth(1).innerText(), /src\/legacy\/history-panel.ts →/);
+  await page.getByLabel("文件差异", { exact: true }).waitFor();
+  const requests = await page.evaluate(() => window.__gwsPreviewRequests); assert.equal(requests.filter(item => item.command === "fileHistory").at(-1).path, file);
+  assert.equal(requests.filter(item => item.command === "diff").at(-1).path, file);
+  await page.getByLabel("文件历史路径", { exact: true }).fill("another-file.ts"); await page.getByRole("button", { name: "读取文件历史", exact: true }).click();
+  await page.waitForFunction(() => window.__gwsPreviewRequests.filter(item => item.command === "fileHistory").at(-1)?.path === "another-file.ts");
+  await page.waitForFunction(() => document.querySelector(".shell")?.getAttribute("aria-busy") === "false");
+  await page.setViewportSize({ width: 420, height: 950 }); assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.deepEqual(errors, []); await page.screenshot({ path: path.join(root, "test-results/file-history.png"), fullPage: true }); await page.close();
+});
+
+test("viewed markers persist separately for commits and exact comparison directions without erasing drafts", async () => {
+  if (!browser) browser = await launch();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } }); const errors = []; page.on("pageerror", error => errors.push(error.message));
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href); await page.getByLabel("文件差异", { exact: true }).waitFor();
+  const viewed = page.getByRole("checkbox", { name: "已查看 src/components/history-panel.ts", exact: true });
+  await viewed.check(); assert.match(await page.getByLabel("本地查看进度", { exact: true }).innerText(), /已查看 1 \/ 3/);
+  await page.getByRole("button", { name: "工作区更改", exact: true }).click(); await page.getByLabel("提交说明", { exact: true }).fill("留给下次提交的说明");
+  await page.getByRole("button", { name: "提交历史", exact: true }).click(); await page.getByLabel("文件差异", { exact: true }).waitFor(); assert.equal(await viewed.isChecked(), true);
+  await page.getByRole("button", { name: "设为对比起点", exact: true }).click(); await page.locator(".commit-row.selected").focus(); await page.keyboard.press("ArrowDown"); await page.getByLabel("文件差异", { exact: true }).waitFor();
+  assert.equal(await viewed.isChecked(), false); await page.getByRole("button", { name: "比较这两个节点", exact: true }).click(); await page.locator(".comparison-route").waitFor();
+  assert.equal(await viewed.isChecked(), false); await viewed.check();
+  await page.getByRole("button", { name: "交换对比方向", exact: true }).click(); await page.waitForFunction(() => document.querySelector(".shell")?.getAttribute("aria-busy") === "false"); assert.equal(await viewed.isChecked(), false);
+  await page.getByRole("button", { name: "交换对比方向", exact: true }).click(); await page.waitForFunction(() => document.querySelector(".shell")?.getAttribute("aria-busy") === "false"); assert.equal(await viewed.isChecked(), true);
+  const saved = await page.evaluate(() => window.__gwsPreviewSaved); assert.ok(saved.reviews.length >= 2); assert.ok(Object.values(saved.drafts).includes("留给下次提交的说明"));
+  await page.screenshot({ path: path.join(root, "test-results/viewed-progress.png"), fullPage: true });
+  const restored = await browser.newPage(); await restored.addInitScript(value => { window.__gwsPreviewSaved = value; }, saved); await restored.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href); await restored.getByLabel("文件差异", { exact: true }).waitFor();
+  assert.equal(await restored.getByRole("checkbox", { name: "已查看 src/components/history-panel.ts", exact: true }).isChecked(), true);
+  await restored.getByRole("button", { name: "重置查看进度", exact: true }).click(); assert.equal(await restored.getByRole("checkbox", { name: "已查看 src/components/history-panel.ts", exact: true }).isChecked(), false);
+  assert.deepEqual(errors, []); await restored.close(); await page.close();
+});
+
+test("worktree overview displays per-directory state, locks and missing paths, and opens only usable linked trees", async () => {
+  if (!browser) browser = await launch();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } }); const errors = []; page.on("pageerror", error => errors.push(error.message));
+  await page.addInitScript(() => { window.__gwsPreviewDelays = { refresh: 800 }; });
+  await page.goto(pathToFileURL(path.join(root, "test-results/preview.html")).href); await page.getByLabel("文件差异", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "本地刷新", exact: true }).click();
+  await page.getByRole("button", { name: "工作树总览", exact: true }).click(); await page.locator(".worktree-card").nth(2).waitFor();
+  assert.match(await page.locator(".worktree-card").nth(1).innerText(), /2 个文件有修改 · 1 个已暂存/); assert.match(await page.locator(".worktree-card").nth(1).innerText(), /已锁定/);
+  const open = page.getByRole("button", { name: "在新窗口打开工作树", exact: true }); assert.equal(await open.nth(0).isDisabled(), true); assert.equal(await open.nth(2).isDisabled(), true); assert.equal(await open.nth(1).isEnabled(), true);
+  await open.nth(1).click(); await page.waitForFunction(() => window.__gwsPreviewRequests.some(item => item.command === "openWorktree"));
+  assert.equal(await page.evaluate(() => window.__gwsPreviewRequests.find(item => item.command === "openWorktree").path), "D:/projects/demo-review");
+  await page.screenshot({ path: path.join(root, "test-results/worktrees.png"), fullPage: true }); await page.setViewportSize({ width: 420, height: 950 }); assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  assert.deepEqual(errors, []); await page.close();
+});

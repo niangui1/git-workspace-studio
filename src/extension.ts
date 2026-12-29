@@ -1,7 +1,8 @@
 import * as vscode from "vscode";
 import * as path from "node:path";
+import * as fs from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
-import { GitError, GitRepository } from "./git";
+import { GitError, GitRepository, validatePath } from "./git";
 import { reviewIds } from "./gerrit";
 import { parseReviewRef } from "./team";
 import { GerritClient, normalizeGerritUrl } from "./gerrit-client";
@@ -49,6 +50,7 @@ export class Studio implements vscode.Disposable {
   private busy = false;
   private operation?: Operation;
   private lastOperation?: Response;
+  private fileRequest?: { id: string; root: string; path: string; ref: string };
   private stateRevision = 0;
   private virtualRevision = 0;
   private readonly directoryRoots = new Map<string, string>();
@@ -149,7 +151,26 @@ export class Studio implements vscode.Disposable {
       if (comparisonRef && !refs.some(ref => ref.fullName === comparisonRef)) comparisonRef = "";
     }
     const snapshot = repository ? await repository.snapshot(limit, historyRef, comparisonRef) : null;
-    return { revision, repositories: [...this.repositories.values()].map(repository => ({ root: repository.root, name: path.basename(repository.root) })), snapshot, maxLimit: 3000, version: this.context.extension.packageJSON.version as string, gerrit: repository ? this.connection(repository) : null };
+    return { revision, repositories: [...this.repositories.values()].map(repository => ({ root: repository.root, name: path.basename(repository.root) })), snapshot, maxLimit: 3000, version: this.context.extension.packageJSON.version as string, gerrit: repository ? this.connection(repository) : null, fileRequest: this.fileRequest?.root === repository?.root ? this.fileRequest : undefined };
+  }
+
+  async showFileHistory(uri?: vscode.Uri): Promise<void> {
+    if (!vscode.workspace.isTrusted) { void vscode.window.showWarningMessage("请先信任当前工作区，再查看文件历史。"); return; }
+    if (this.busy) { void vscode.window.showWarningMessage("另一个操作尚未完成，请完成后再打开文件历史。"); return; }
+    const target = uri ?? vscode.window.activeTextEditor?.document.uri;
+    if (!target || target.scheme !== "file") { void vscode.window.showWarningMessage("请先打开一个本地仓库文件，或在资源管理器中右键文件。"); return; }
+    try {
+      const stat = await fs.stat(target.fsPath).catch(() => undefined);
+      if (stat?.isDirectory()) throw new GitError("请选择文件查看历史。");
+      const directory = await fs.realpath(path.dirname(target.fsPath));
+      const repository = await GitRepository.open(directory);
+      const file = path.relative(repository.root, path.join(directory, path.basename(target.fsPath))).split(path.sep).join("/"); validatePath(file);
+      if (this.busy) throw new GitError("另一个操作已开始，请完成后再打开文件历史。");
+      this.repositories.set(repository.root, repository); this.selected = repository.root;
+      this.historyRef = "all"; this.comparisonRef = ""; this.limit = this.pageSize();
+      this.fileRequest = { id: randomBytes(12).toString("hex"), root: repository.root, path: file, ref: "HEAD" };
+      await this.open();
+    } catch (error) { void vscode.window.showWarningMessage(this.errorText(error)); }
   }
 
   async open(): Promise<void> {
@@ -256,6 +277,17 @@ export class Studio implements vscode.Disposable {
       case "fetchReview": return this.fetchReview();
       case "loadMore": this.limit = Math.min(3000, this.limit + this.pageSize()); return this.state();
       case "detail": return this.repository().detail(text(message.hash, "提交编号"));
+      case "fileHistory": {
+        const limit = message.limit ?? 100;
+        if (!Number.isSafeInteger(limit)) throw new GitError("文件历史分页参数无效。");
+        return { fileHistory: await this.repository().fileHistory(text(message.path, "文件路径", 4096), text(message.ref ?? "HEAD", "起始版本", 512), limit as number), nextView: "fileHistory" };
+      }
+      case "worktrees": return { worktrees: await this.repository().worktrees() };
+      case "openWorktree": {
+        const repository = await this.repository().linkedWorktree(text(message.path, "工作树目录", 4096));
+        await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(repository.root), { forceNewWindow: true });
+        return { message: "已在新窗口打开工作树" };
+      }
       case "compare": return { comparison: await this.repository().compare(text(message.from, "起始提交"), text(message.to, "目标提交")), nextView: "comparison" };
       case "preflight": return { preflight: await this.repository().preflight(text(message.target, "审核目标分支", 512)) };
       case "diff": return this.repository().diff(this.diffRequest(message));
@@ -488,7 +520,7 @@ export class Studio implements vscode.Disposable {
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src ' + webview.cspSource + ' data:; style-src ' + webview.cspSource + '; script-src \'nonce-' + nonce + '\'; font-src ' + webview.cspSource + ';">' +
       '<link rel="stylesheet" href="' + resource("main.css") + '"><title>Git Workspace Studio</title></head><body>' +
       '<div id="app"><div class="boot"><span class="spinner"></span>正在连接本地 Git 仓库…</div></div>' +
-      '<script nonce="' + nonce + '" src="' + resource("graph.js") + '"></script><script nonce="' + nonce + '" src="' + resource("rpc.js") + '"></script><script nonce="' + nonce + '" src="' + resource("main.js") + '"></script></body></html>';
+      '<script nonce="' + nonce + '" src="' + resource("graph.js") + '"></script><script nonce="' + nonce + '" src="' + resource("rpc.js") + '"></script><script nonce="' + nonce + '" src="' + resource("review.js") + '"></script><script nonce="' + nonce + '" src="' + resource("main.js") + '"></script></body></html>';
   }
 
   dispose(): void { if (this.refreshing) clearTimeout(this.refreshing); this.panel?.dispose(); for (const item of this.watches.values()) item.dispose(); for (const item of this.subscriptions) item.dispose(); }
@@ -498,6 +530,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Studio
   const studio = new Studio(context);
   context.subscriptions.push(studio, vscode.window.registerTreeDataProvider("gitWorkspaceStudio.launcher", new Launcher()),
     vscode.commands.registerCommand("gitWorkspaceStudio.open", () => studio.open()),
+    vscode.commands.registerCommand("gitWorkspaceStudio.fileHistory", (uri?: vscode.Uri) => studio.showFileHistory(uri)),
     vscode.commands.registerCommand("gitWorkspaceStudio.refresh", () => studio.refresh()));
   await studio.initialize();
   // The isolated extension test runner exercises the real message handler without adding production commands.

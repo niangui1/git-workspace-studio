@@ -101,3 +101,12 @@ test("a completed mutation receipt remains available when the subsequent state r
   assert.equal(response.value.receipt.value.hash, "success-before-refresh-error"); assert.equal(response.value.operation, null);
   assert.match(response.value.warning, /本地状态刷新失败/);
 });
+
+test("worktree opening verifies repository membership before opening a new editor window", async t => {
+  const f = fixture(); t.after(() => f.studio.dispose()); await f.studio.open(); await f.send("bootstrap", 1);
+  const calls = []; f.vscode.Uri.file = fsPath => ({ scheme: "file", fsPath }); f.vscode.commands.executeCommand = async (...args) => { calls.push(args); };
+  const roots = []; f.studio.repositories = new Map([["repo", { linkedWorktree: async directory => { roots.push(directory); if (directory !== "registered") throw new Error("unregistered worktree"); return { root: "verified-root" }; } }]]);
+  await f.send("openWorktree", 2, undefined, { path: "unregistered" }); assert.match(f.messages.at(-1).error, /unregistered/); assert.equal(calls.length, 0);
+  await f.send("openWorktree", 3, undefined, { path: "registered" });
+  assert.deepEqual(roots, ["unregistered", "registered"]); assert.equal(calls[0][0], "vscode.openFolder"); assert.equal(calls[0][1].fsPath, "verified-root"); assert.equal(calls[0][2].forceNewWindow, true);
+});
